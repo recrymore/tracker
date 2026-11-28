@@ -4,6 +4,8 @@ import asyncio
 import html
 import logging
 import os
+import random
+import math
 import re
 import sqlite3
 from collections import Counter
@@ -23,6 +25,23 @@ ROUTES = (
 )
 NEWS_URL = 'https://t.me/swopkod'
 LOG = logging.getLogger('swop')
+
+
+def shuffled_ids(collections):
+    ids = list(collections)
+    random.shuffle(ids)
+    return ids
+
+
+def log_delay():
+    raw = os.getenv('SWOP_LOG_DELAY', '4')
+    try:
+        delay = float(raw)
+        if not math.isfinite(delay) or delay < 0:
+            raise ValueError
+    except (ValueError, OverflowError):
+        raise SystemExit('SWOP_LOG_DELAY: укажите неотрицательное число секунд.') from None
+    return max(3.2, delay)
 
 
 def route(price):
@@ -227,6 +246,8 @@ async def monitor(test=False):
             LOG.info('Список collections в config.yaml игнорируется: мониторинг всех коллекций.')
         tz = ZoneInfo(cfg.get('timezone', 'Europe/Kyiv'))
         pause = max(2.0, float(os.getenv('SWOP_SCAN_DELAY', '3')))
+        send_pause = log_delay()
+        LOG.info('SWOP V4: случайный порядок коллекций, пауза после лога %s сек.', send_pause)
         # One authenticated account only; respect server flood waits.
         client = TelegramClient(os.getenv('TELEGRAM_SESSION_1', 'userbot'), int(os.environ['TELEGRAM_API_ID']), os.environ['TELEGRAM_API_HASH'], flood_sleep_threshold=0)
         await client.connect()
@@ -281,7 +302,7 @@ async def monitor(test=False):
                 LOG.warning('Курс Stars: %s; используется предыдущий, если доступен.', type(exc).__name__)
             catalog = await request(functions.payments.GetStarGiftsRequest(hash=0))
             collections = {g.id: str(getattr(g, 'title', None) or g.id) for g in getattr(catalog, 'gifts', []) if getattr(g, 'availability_resale', None)}
-            ids = list(collections)
+            ids = shuffled_ids(collections)
             if not ids:
                 LOG.warning('Нет доступных коллекций. Повтор через 60 секунд.')
                 await asyncio.sleep(60)
@@ -327,9 +348,10 @@ async def monitor(test=False):
                                     await asyncio.sleep(exc.retry_after + 1)
                             stats['sent'] += 1
                             LOG.info('%s: цена=%s GRAM, флор=%s GRAM → %s', slug, format_gram(gram), format_gram(floor[0]), label)
-                            await asyncio.sleep(3.2)
                         db.execute('INSERT OR IGNORE INTO seen VALUES (?,?)', key)
                         db.commit()
+                        if not first:
+                            await asyncio.sleep(send_pause)
                     if first and rate is not None:
                         db.execute('INSERT OR IGNORE INTO initialized VALUES (?)', (str(cid),))
                         db.commit()
