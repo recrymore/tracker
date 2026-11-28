@@ -136,7 +136,7 @@ def with_floor(text, floor):
     return text.replace('\n\n🧩', '\n' + line + '\n\n🧩', 1)
 
 
-def market_card(gift, tz, rate=None, seller_info=None):
+def market_card(gift, tz, rate=None):
     if onchain(gift):
         return None
     slug = str(getattr(gift, 'slug', '') or '')
@@ -166,26 +166,15 @@ def market_card(gift, tz, rate=None, seller_info=None):
     shown = gram.quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP) if estimated else gram
     cost = (f'{stars} ★ · ' if stars is not None else '') + ('≈ ' if estimated else '') + f'{format_gram(shown)} GRAM'
     
+    # Оформление в точности как на скрине
     text = (
         f'🎁 <a href="{url}">{title} #{num}</a>\n'
         f'💰 <b>{cost}</b>\n\n'
         f'🧩 Модель: {esc(model + rarity)}\n'
         f'🎨 Фон: {esc(backdrop)} · Узор: {esc(pattern)}\n\n'
+        f'🕒 {datetime.now(tz).strftime("%d.%m.%Y %H:%M:%S")}'
     )
-    
-    if seller_info:
-        user_str = f"@{seller_info['username']} · {seller_info['id']}" if seller_info.get('username') else str(seller_info['id'])
-        text += f"👤 {esc(user_str)}\n"
-        text += f"📊 Уровень: {seller_info.get('level', '—')}\n"
-        text += f"🎁 NFT у продавца: {seller_info.get('nft_count', '—')}\n"
-        text += f"💬 Сообщения: {esc(seller_info.get('free_messages', 'бесплатно'))}\n"
-        if seller_info.get('premium'):
-            text += f"⭐ с Premium\n"
-        text += "\n"
-        
-    text += f'🕒 {datetime.now(tz).strftime("%d.%m.%Y %H:%M:%S")}'
-    
-    return slug, gram, text, url, seller_info
+    return slug, gram, text, url
 
 
 def update_news(path):
@@ -260,7 +249,7 @@ async def monitor(test=False):
         pause = max(2.0, float(os.getenv('SWOP_SCAN_DELAY', '3')))
         send_pause = log_delay()
         LOG.info('SWOP V4: случайный порядок коллекций, пауза после лога %s сек.', send_pause)
-        # One authenticated account only; respect server flood waits.
+        
         client = TelegramClient(os.getenv('TELEGRAM_SESSION_1', 'userbot'), int(os.environ['TELEGRAM_API_ID']), os.environ['TELEGRAM_API_HASH'], flood_sleep_threshold=0)
         await client.connect()
         if not await client.is_user_authorized():
@@ -269,6 +258,7 @@ async def monitor(test=False):
         db.execute('CREATE TABLE IF NOT EXISTS seen (slug TEXT NOT NULL, price TEXT NOT NULL, PRIMARY KEY(slug, price))')
         db.execute('CREATE TABLE IF NOT EXISTS initialized (collection TEXT PRIMARY KEY)')
         db.commit()
+        
         async def request(call):
             while True:
                 try:
@@ -276,16 +266,14 @@ async def monitor(test=False):
                 except errors.FloodWaitError as exc:
                     LOG.warning('Telegram требует паузу %s сек.', exc.seconds)
                     await asyncio.sleep(exc.seconds + 1)
+                    
         async def fetch_floor(cid, rate):
-            # Price-ordered requests are separate from newest/price-changed listings.
-            # Inspect up to 3 pages if the cheapest page has no non-chain priced gifts.
             offset = ''
             for _ in range(3):
                 await asyncio.sleep(pause)
                 result = await request(functions.payments.GetResaleStarGiftsRequest(
                     gift_id=cid, offset=offset, limit=100, sort_by_price=True))
                 gifts = getattr(result, 'gifts', []) or []
-                # Do not guess when a comparable price is unavailable.
                 if rate is None and any(not onchain(g) and prices(g)[0] is not None and prices(g)[1] is None for g in gifts):
                     return None
                 floor = collection_floor(gifts, rate)
@@ -299,7 +287,9 @@ async def monitor(test=False):
 
         rate = None
         cycle = 0
-        user_cache = {}  # Кэш информации о продавцах
+        user_cache = {}       # Кэш профилей продавцов {owner_id: (username, nft_count)}
+        slug_owner_cache = {} # Кэш ID владельцев по слагу {slug: owner_id}
+        
         while True:
             cycle += 1
             try:
@@ -313,6 +303,7 @@ async def monitor(test=False):
                     LOG.warning('Курс Stars не получен; используется предыдущий, если доступен.')
             except Exception as exc:
                 LOG.warning('Курс Stars: %s; используется предыдущий, если доступен.', type(exc).__name__)
+                
             catalog = await request(functions.payments.GetStarGiftsRequest(hash=0))
             collections = {g.id: str(getattr(g, 'title', None) or g.id) for g in getattr(catalog, 'gifts', []) if getattr(g, 'availability_resale', None)}
             ids = shuffled_ids(collections)
@@ -322,6 +313,7 @@ async def monitor(test=False):
                 continue
             LOG.info('Коллекций для сканирования: %s', len(ids))
             totals = Counter()
+            
             for index, cid in enumerate(ids, 1):
                 stats = Counter()
                 try:
@@ -329,94 +321,122 @@ async def monitor(test=False):
                     first = not db.execute('SELECT 1 FROM initialized WHERE collection=?', (str(cid),)).fetchone()
                     floor = None
                     floor_checked = False
+                    
                     for gift in getattr(response, 'gifts', []) or []:
                         stats['received'] += 1
                         if onchain(gift):
                             stats['onchain'] += 1
                             continue
                         
+                        slug = str(getattr(gift, 'slug', '') or '')
                         owner_id = getattr(gift, 'owner_id', None)
-                        seller_info = None
+                        
+                        # Получаем ID владельца через уникальный подарок, если его нет в списке
+                        if not owner_id and slug:
+                            if slug in slug_owner_cache:
+                                owner_id = slug_owner_cache[slug]
+                            else:
+                                try:
+                                    unique_gift = await request(functions.payments.GetUniqueStarGiftRequest(slug=slug))
+                                    peer = getattr(unique_gift, 'owner_id', None)
+                                    if peer:
+                                        owner_id = getattr(peer, 'user_id', None) or getattr(peer, 'channel_id', None)
+                                    slug_owner_cache[slug] = owner_id
+                                except Exception as e:
+                                    LOG.debug(f"Не удалось получить unique_gift для {slug}: {e}")
+                                    slug_owner_cache[slug] = None
+
+                        # Получаем профиль продавца и считаем NFT
+                        username = None
                         nft_count = 0
                         if owner_id:
                             if owner_id in user_cache:
-                                seller_info, nft_count = user_cache[owner_id]
+                                username, nft_count = user_cache[owner_id]
                             else:
                                 try:
-                                    entity = await client.get_entity(owner_id)
-                                    full_user = await client(functions.users.GetFullUserRequest(id=owner_id))
-                                    nft_count = getattr(full_user, 'stargifts_count', 0) or 0
-                                    seller_info = {
-                                        'username': getattr(entity, 'username', None),
-                                        'id': entity.id,
-                                        'level': getattr(full_user, 'stars_rating', 0),
-                                        'nft_count': nft_count,
-                                        'premium': getattr(entity, 'premium', False),
-                                        'free_messages': 'бесплатно'
-                                    }
-                                    user_cache[owner_id] = (seller_info, nft_count)
+                                    full_user = await request(functions.users.GetFullUserRequest(id=owner_id))
+                                    user = full_user.users[0]
+                                    username = getattr(user, 'username', None)
+                                    nft_count = getattr(full_user.full_user, 'stargifts_count', 0) or 0
+                                    user_cache[owner_id] = (username, nft_count)
                                 except Exception as e:
-                                    LOG.warning(f"Не удалось получить информацию о продавце {owner_id}: {e}")
-                                    seller_info = {'username': None, 'id': owner_id, 'level': '—', 'nft_count': '—', 'premium': False, 'free_messages': '—'}
-                                    nft_count = 0
-                                    user_cache[owner_id] = (seller_info, nft_count)
-                        
+                                    LOG.debug(f"Не удалось получить профиль {owner_id}: {e}")
+                                    user_cache[owner_id] = (None, 0)
+
+                        # Фильтр: если NFT больше 5, пропускаем
                         if nft_count > 5:
-                            stats['seller_nft_gt_5'] += 1
-                            slug = str(getattr(gift, 'slug', '') or '')
+                            stats['nft_gt_5'] += 1
                             if slug:
                                 db.execute('INSERT OR IGNORE INTO seen VALUES (?,?)', (slug, stable_key(gift)))
                                 db.commit()
                             continue
 
-                        card = market_card(gift, tz, rate, seller_info)
+                        card = market_card(gift, tz, rate)
                         if card is None:
                             stats['no_price_or_invalid'] += 1
                             continue
+                            
                         stats['eligible'] += 1
-                        slug, gram, text, url, s_info = card
+                        slug, gram, text, url = card
                         key = (slug, stable_key(gift))
+                        
                         if db.execute('SELECT 1 FROM seen WHERE slug=? AND price=?', key).fetchone():
                             continue
+                            
                         if not first:
                             if not floor_checked:
                                 floor = await fetch_floor(cid, rate)
                                 floor_checked = True
                             if floor is None:
                                 stats['no_floor'] += 1
-                                continue  # do not mark as seen; retry next cycle if still available
+                                continue
+                                
                             _, name, thread, label = route(floor[0])
                             text = with_floor(text, floor)
                             
                             buttons = []
-                            if s_info:
-                                dm_url = f'https://t.me/{s_info["username"]}' if s_info.get('username') else f'tg://user?id={s_info["id"]}'
+                            # Кнопка ЛС, если нашли юзера
+                            if owner_id:
+                                dm_url = f'https://t.me/{username}' if username else f'tg://user?id={owner_id}'
                                 buttons.append([InlineKeyboardButton(text='✉️ Написать продавцу', url=dm_url)])
+                            
+                            # Кнопка маркета
                             buttons.append([InlineKeyboardButton(text='🔗 Открыть на маркете', url=url)])
                             keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
                             
                             while True:
                                 try:
-                                    await bots[name].send_message(CHAT_ID, text, message_thread_id=thread, parse_mode=ParseMode.HTML, reply_markup=keyboard, link_preview_options=LinkPreviewOptions(is_disabled=False, url=url, prefer_large_media=True))
+                                    await bots[name].send_message(
+                                        CHAT_ID, text, 
+                                        message_thread_id=thread, 
+                                        parse_mode=ParseMode.HTML, 
+                                        reply_markup=keyboard, 
+                                        link_preview_options=LinkPreviewOptions(is_disabled=False, url=url, prefer_large_media=True)
+                                    )
                                     break
                                 except TelegramRetryAfter as exc:
                                     await asyncio.sleep(exc.retry_after + 1)
                             stats['sent'] += 1
                             LOG.info('%s: цена=%s GRAM, флор=%s GRAM → %s', slug, format_gram(gram), format_gram(floor[0]), label)
+                            
                         db.execute('INSERT OR IGNORE INTO seen VALUES (?,?)', key)
                         db.commit()
                         if not first:
                             await asyncio.sleep(send_pause)
+                            
                     if first and rate is not None:
                         db.execute('INSERT OR IGNORE INTO initialized VALUES (?)', (str(cid),))
                         db.commit()
+                        
                 except errors.SessionRevokedError:
                     raise SystemExit('Сессия Telegram отозвана. Мониторинг остановлен.')
                 except Exception as exc:
                     LOG.warning('Коллекция %s: ошибка %s; повтор в следующем цикле.', cid, type(exc).__name__)
+                    
                 totals.update(stats)
-                LOG.info('[%s/%s] %s | получено=%s, onchain=%s, nft_gt_5=%s, без цены/некорр.=%s, подходят=%s, без флора=%s, отправлено=%s', index, len(ids), collections[cid], stats['received'], stats['onchain'], stats['seller_nft_gt_5'], stats['no_price_or_invalid'], stats['eligible'], stats['no_floor'], stats['sent'])
+                LOG.info('[%s/%s] %s | получено=%s, onchain=%s, nft_gt_5=%s, без цены/некорр.=%s, подходят=%s, без флора=%s, отправлено=%s', index, len(ids), collections[cid], stats['received'], stats['onchain'], stats['nft_gt_5'], stats['no_price_or_invalid'], stats['eligible'], stats['no_floor'], stats['sent'])
                 await asyncio.sleep(pause)
+                
             LOG.info('Обход %s завершён: %s', cycle, dict(totals))
     finally:
         if db is not None:
