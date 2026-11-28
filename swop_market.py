@@ -124,14 +124,7 @@ def collection_floor(gifts, rate):
     return min(values, key=lambda item: (item[0], item[1])) if values else None
 
 
-def with_floor(text, floor):
-    gram, estimated = floor
-    shown = gram.quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP) if estimated else gram
-    line = '📊 Флор коллекции: <b>' + ('≈ ' if estimated else '') + format_gram(shown) + ' GRAM</b>'
-    return text.replace('\n\n🧩', '\n' + line + '\n\n🧩', 1)
-
-
-def market_card(gift, tz, rate=None, seller_info=None):
+def market_card(gift, tz, rate=None, seller_info=None, floor=None):
     if onchain(gift):
         return None
     slug = str(getattr(gift, 'slug', '') or '')
@@ -140,6 +133,7 @@ def market_card(gift, tz, rate=None, seller_info=None):
     stars, gram, estimated = market_price(gift, rate)
     if gram is None or route(gram) is None:
         return None
+    
     model = backdrop = pattern = '—'
     rarity = ''
     for attr in getattr(gift, 'attributes', None) or []:
@@ -149,36 +143,62 @@ def market_card(gift, tz, rate=None, seller_info=None):
             obj = getattr(attr, 'rarity', None)
             permille = getattr(obj, 'permille', getattr(attr, 'rarity_permille', None))
             if permille is not None:
-                rarity = f' ({Decimal(permille) / 10:g}%)'
+                rarity = f'{Decimal(permille) / 10:g}%'
         elif kind == 'StarGiftAttributeBackdrop':
             backdrop = str(getattr(attr, 'name', '—'))
         elif kind == 'StarGiftAttributePattern':
             pattern = str(getattr(attr, 'name', '—'))
+    
     esc = html.escape
     url = f'https://t.me/nft/{slug}'
     title = esc(str(getattr(gift, 'title', 'Подарок') or 'Подарок'))
     num = esc(str(getattr(gift, 'num', '—')))
     shown = gram.quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP) if estimated else gram
-    cost = (f'{stars} ★ · ' if stars is not None else '') + ('≈ ' if estimated else '') + f'{format_gram(shown)} GRAM'
     
-    text = (
-        f'🎁 <a href="{url}">{title} #{num}</a>\n'
-        f'💰 <b>{cost}</b>\n\n'
-        f'🧩 Модель: {esc(model + rarity)}\n'
-        f'🎨 Фон: {esc(backdrop)} · Узор: {esc(pattern)}\n\n'
-    )
+    price_parts = []
+    if stars is not None:
+        price_parts.append(f'{stars} ★')
+    price_parts.append(f'{format_gram(shown)} GRAM')
+    price_line = f'💰 <b>{" · ".join(price_parts)}</b>'
+    
+    text = f"🎉 <b>Новый листинг</b>\n\n🎁 <a href=\"{url}\">{title} #{num}</a>\n{price_line}\n"
+    
+    if floor:
+        f_gram, f_estimated = floor
+        f_shown = f_gram.quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP) if f_estimated else f_gram
+        text += f"📊 Флор коллекции: <b>{'≈ ' if f_estimated else ''}{format_gram(f_shown)} GRAM</b>\n"
+        
+    text += "\n"
+    
+    model_str = f"{esc(model)} ({esc(rarity)})" if rarity else esc(model)
+    text += f"🧩 Модель: {model_str}\n"
+    text += f"🎨 Фон: {esc(backdrop)} · Узор: {esc(pattern)}\n\n"
     
     if seller_info:
-        user_str = f"@{seller_info['username']} · {seller_info['id']}" if seller_info.get('username') else str(seller_info['id'])
-        text += f"👤 {esc(user_str)}\n"
-        text += f"📊 Уровень: {seller_info.get('level', '—')}\n"
-        text += f"🎁 NFT у продавца: {seller_info.get('nft_count', '—')}\n"
-        text += f"💬 Сообщения: {esc(seller_info.get('free_messages', 'бесплатно'))}\n"
-        if seller_info.get('premium'):
-            text += f"⭐ с Premium\n"
-        text += "\n"
+        username = seller_info.get('username')
+        owner_id = seller_info.get('id')
+        if username:
+            clean_user = esc(username.lstrip("@"))
+            seller_line = f"👤 <a href=\"https://t.me/{clean_user}\">@{clean_user}</a> · <code>{owner_id}</code>\n"
+        else:
+            seller_line = f"👤 <a href=\"tg://user?id={owner_id}\">профиль</a> · <code>{owner_id}</code>\n"
+            
+        level_str = str(seller_info.get('level', 1) or 1)
+        nft_count = seller_info.get('nft_count', 0) or 0
+        nft_line = f"🎁 NFT у продавца: {nft_count}\n"
         
-    text += f'🕒 {datetime.now(tz).strftime("%d.%m.%Y %H:%M:%S")}'
+        paid_msgs = seller_info.get('send_paid_messages_stars', 0) or 0
+        messages_str = "бесплатно" if not paid_msgs else f"{paid_msgs} ★"
+        
+        premium_status = "с Premium" if seller_info.get('premium') else "без Premium"
+        
+        text += f"{seller_line}"
+        text += f"📊 Уровень: {level_str}\n"
+        text += f"{nft_line}"
+        text += f"💬 Сообщения: {messages_str}\n"
+        text += f"⭐ {premium_status}\n\n"
+        
+    text += f"🕓 {datetime.now(tz).strftime('%d.%m.%Y %H:%M:%S')}"
     
     return slug, gram, text, url, seller_info
 
@@ -324,6 +344,7 @@ async def monitor(test=False):
                 try:
                     response = await request(functions.payments.GetResaleStarGiftsRequest(gift_id=cid, offset='', limit=100))
                     first = not db.execute('SELECT 1 FROM initialized WHERE collection=?', (str(cid),)).fetchone()
+                    
                     floor = None
                     floor_checked = False
                     
@@ -332,10 +353,39 @@ async def monitor(test=False):
                         if onchain(gift):
                             stats['onchain'] += 1
                             continue
-                        
+                            
                         slug = str(getattr(gift, 'slug', '') or '')
-                        owner_id = getattr(gift, 'owner_id', None)
+                        if not re.fullmatch(r'[A-Za-z0-9_-]+', slug):
+                            stats['no_price_or_invalid'] += 1
+                            continue
+                            
+                        stars, gram, estimated = market_price(gift, rate)
+                        if gram is None or route(gram) is None:
+                            stats['no_price_or_invalid'] += 1
+                            continue
+                            
+                        key = (slug, stable_key(gift))
                         
+                        if first:
+                            db.execute('INSERT OR IGNORE INTO seen VALUES (?,?)', key)
+                            continue
+                            
+                        if db.execute('SELECT 1 FROM seen WHERE slug=? AND price=?', key).fetchone():
+                            continue
+                            
+                        if not floor_checked:
+                            floor = await fetch_floor(cid, rate)
+                            floor_checked = True
+                        if floor is None:
+                            stats['no_floor'] += 1
+                            continue
+                            
+                        owner_id = getattr(gift, 'owner_id', None)
+                        if isinstance(owner_id, int):
+                            pass
+                        elif owner_id is not None:
+                            owner_id = getattr(owner_id, 'user_id', None) or getattr(owner_id, 'channel_id', None)
+                            
                         if not owner_id and slug:
                             if slug in slug_owner_cache:
                                 owner_id = slug_owner_cache[slug]
@@ -344,7 +394,9 @@ async def monitor(test=False):
                                     unique_gift = await request(functions.payments.GetUniqueStarGiftRequest(slug=slug))
                                     gift_obj = getattr(unique_gift, 'gift', unique_gift)
                                     peer = getattr(gift_obj, 'owner_id', None)
-                                    if peer:
+                                    if isinstance(peer, int):
+                                        owner_id = peer
+                                    elif peer is not None:
                                         owner_id = getattr(peer, 'user_id', None) or getattr(peer, 'channel_id', None)
                                     slug_owner_cache[slug] = owner_id
                                 except Exception as e:
@@ -358,85 +410,66 @@ async def monitor(test=False):
                             else:
                                 try:
                                     full_user = await request(functions.users.GetFullUserRequest(id=owner_id))
+                                    if not full_user.users:
+                                        raise ValueError("No user object returned")
                                     user = full_user.users[0]
-                                    username = getattr(user, 'username', None)
-                                    nft_count = getattr(full_user.full_user, 'stargifts_count', 0) or 0
-                                    level = getattr(full_user.full_user, 'stars_rating', 0) or 0
-                                    premium = getattr(user, 'premium', False)
-                                    
                                     seller_info = {
-                                        'username': username,
+                                        'username': getattr(user, 'username', None),
                                         'id': owner_id,
-                                        'level': level,
-                                        'nft_count': nft_count,
-                                        'premium': premium,
-                                        'free_messages': 'бесплатно'
+                                        'level': getattr(full_user.full_user, 'stars_rating', 1) or 1,
+                                        'nft_count': getattr(full_user.full_user, 'stargifts_count', 0) or 0,
+                                        'premium': getattr(user, 'premium', False),
+                                        'send_paid_messages_stars': getattr(full_user.full_user, 'send_paid_messages_stars', 0) or 0
                                     }
                                     user_cache[owner_id] = seller_info
                                 except Exception as e:
-                                    LOG.debug(f"Не удалось получить профиль {owner_id}: {e}")
+                                    LOG.warning(f"Не удалось получить профиль {owner_id}: {e}")
                                     seller_info = None
                                     user_cache[owner_id] = None
-                                    
-                        # Фильтр NFT > 5
+
                         if seller_info and seller_info.get('nft_count', 0) > 5:
                             stats['nft_gt_5'] += 1
-                            if slug:
-                                db.execute('INSERT OR IGNORE INTO seen VALUES (?,?)', (slug, stable_key(gift)))
-                                db.commit()
+                            db.execute('INSERT OR IGNORE INTO seen VALUES (?,?)', key)
+                            db.commit()
                             continue
-
-                        card = market_card(gift, tz, rate, seller_info)
+                            
+                        card = market_card(gift, tz, rate, seller_info, floor)
                         if card is None:
                             stats['no_price_or_invalid'] += 1
                             continue
                             
                         stats['eligible'] += 1
-                        slug, gram, text, url, s_info = card
-                        key = (slug, stable_key(gift))
+                        slug, gram, text, url, _ = card
+                        _, name, thread, label = route(floor[0])
                         
-                        if db.execute('SELECT 1 FROM seen WHERE slug=? AND price=?', key).fetchone():
-                            continue
+                        buttons = []
+                        if owner_id:
+                            username = seller_info.get('username') if seller_info else None
+                            dm_url = f'https://t.me/{username}' if username else f'tg://user?id={owner_id}'
+                            buttons.append([InlineKeyboardButton(text='✉️ Написать продавцу', url=dm_url)])
                             
-                        if not first:
-                            if not floor_checked:
-                                floor = await fetch_floor(cid, rate)
-                                floor_checked = True
-                            if floor is None:
-                                stats['no_floor'] += 1
-                                continue
-                                
-                            _, name, thread, label = route(floor[0])
-                            text = with_floor(text, floor)
-                            
-                            buttons = []
-                            if s_info:
-                                dm_url = f'https://t.me/{s_info["username"]}' if s_info.get('username') else f'tg://user?id={s_info["id"]}'
-                                buttons.append([InlineKeyboardButton(text='✉️ Написать продавцу', url=dm_url)])
-                            
-                            buttons.append([InlineKeyboardButton(text='🔗 Открыть на маркете', url=url)])
-                            keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-                            
-                            while True:
-                                try:
-                                    await bots[name].send_message(
-                                        CHAT_ID, text, 
-                                        message_thread_id=thread, 
-                                        parse_mode=ParseMode.HTML, 
-                                        reply_markup=keyboard, 
-                                        link_preview_options=LinkPreviewOptions(is_disabled=False, url=url, prefer_large_media=True)
-                                    )
-                                    break
-                                except TelegramRetryAfter as exc:
-                                    await asyncio.sleep(exc.retry_after + 1)
-                            stats['sent'] += 1
-                            LOG.info('%s: цена=%s GRAM, флор=%s GRAM → %s', slug, format_gram(gram), format_gram(floor[0]), label)
-                            
+                        buttons.append([InlineKeyboardButton(text='🔗 Открыть на маркете', url=url)])
+                        keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
+                        
+                        while True:
+                            try:
+                                await bots[name].send_message(
+                                    CHAT_ID, text, 
+                                    message_thread_id=thread, 
+                                    parse_mode=ParseMode.HTML, 
+                                    reply_markup=keyboard, 
+                                    link_preview_options=LinkPreviewOptions(is_disabled=False, url=url, prefer_large_media=True)
+                                )
+                                break
+                            except TelegramRetryAfter as exc:
+                                await asyncio.sleep(exc.retry_after + 1)
+                        stats['sent'] += 1
+                        LOG.info('%s: цена=%s GRAM, флор=%s GRAM → %s', slug, format_gram(gram), format_gram(floor[0]), label)
+                        
                         db.execute('INSERT OR IGNORE INTO seen VALUES (?,?)', key)
                         db.commit()
-                        if not first:
-                            await asyncio.sleep(send_pause)
-                            
+                        await asyncio.sleep(send_pause)
+                        
                     if first and rate is not None:
                         db.execute('INSERT OR IGNORE INTO initialized VALUES (?)', (str(cid),))
                         db.commit()
