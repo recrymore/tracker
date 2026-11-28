@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import html
+import json
 import logging
 import os
 import random
@@ -25,6 +26,33 @@ ROUTES = (
 )
 NEWS_URL = 'https://t.me/swopkod'
 LOG = logging.getLogger('swop')
+
+# Пытаемся подключиться к основной базе бота для чтения кэша продавцов
+try:
+    MAIN_DB = sqlite3.connect('gifts_monitor.db', check_same_thread=False)
+    MAIN_DB.row_factory = sqlite3.Row
+except Exception as e:
+    LOG.warning(f"Не удалось подключиться к gifts_monitor.db: {e}")
+    MAIN_DB = None
+
+
+def get_main_seller_data(slug, owner_name):
+    """Берет данные продавца из основной базы, которую наполняет userbot.py."""
+    if not MAIN_DB:
+        return None
+    try:
+        if slug:
+            row = MAIN_DB.execute("SELECT data FROM gift_registry WHERE slug=?", (slug,)).fetchone()
+            if row and row['data']:
+                return json.loads(row['data'])
+        if owner_name:
+            # Ищем по совпадению имени в seller_cache
+            row = MAIN_DB.execute("SELECT data FROM seller_cache WHERE data LIKE ?", (f'%"{owner_name}"%',)).fetchone()
+            if row and row['data']:
+                return json.loads(row['data'])
+    except Exception:
+        pass
+    return None
 
 
 def shuffled_ids(collections):
@@ -124,7 +152,7 @@ def collection_floor(gifts, rate):
     return min(values, key=lambda item: (item[0], item[1])) if values else None
 
 
-def market_card(gift, tz, rate=None, seller_info=None, floor=None):
+def market_card(gift, tz, rate=None, seller_info=None, floor=None, owner_name=""):
     if onchain(gift):
         return None
     slug = str(getattr(gift, 'slug', '') or '')
@@ -197,6 +225,8 @@ def market_card(gift, tz, rate=None, seller_info=None, floor=None):
         text += f"{nft_line}"
         text += f"💬 Сообщения: {messages_str}\n"
         text += f"⭐ {premium_status}\n\n"
+    elif owner_name:
+        text += f"👤 <b>{esc(owner_name)}</b>\n\n"
         
     text += f"🕓 {datetime.now(tz).strftime('%d.%m.%Y %H:%M:%S')}"
     
@@ -385,6 +415,16 @@ async def monitor(test=False):
                         owner_id = getattr(getattr(gift, "owner_id", None), "user_id", None)
                         owner_name = (getattr(gift, "owner_name", "") or "").strip()
                         
+                        # 1. Ищем в users_map
+                        if not owner_id and owner_name:
+                            for u in users_map.values():
+                                fn = (getattr(u, "first_name", "") or "").strip()
+                                un = (getattr(u, "username", "") or "").strip()
+                                if owner_name.lower() == fn.lower() or owner_name.lower().lstrip("@") == un.lower():
+                                    owner_id = u.id
+                                    break
+
+                        # 2. Ищем в OriginalDetails
                         if not owner_id:
                             for attr in getattr(gift, "attributes", []):
                                 if type(attr).__name__ == "StarGiftAttributeOriginalDetails" or hasattr(attr, "recipient_id"):
@@ -393,16 +433,7 @@ async def monitor(test=False):
                                         owner_id = getattr(rec_peer, "user_id", None)
                                     break
                                     
-                        if not owner_id and owner_name:
-                            for u in users_map.values():
-                                fn = (getattr(u, "first_name", "") or "").strip()
-                                ln = (getattr(u, "last_name", "") or "").strip()
-                                un = (getattr(u, "username", "") or "").strip()
-                                full = f"{fn} {ln}".strip()
-                                if owner_name.lower() == full.lower() or owner_name.lower().lstrip("@") == un.lower():
-                                    owner_id = u.id
-                                    break
-                                    
+                        # 3. Ищем через UniqueStarGift
                         if not owner_id and slug:
                             if slug in slug_owner_cache:
                                 owner_id = slug_owner_cache[slug]
@@ -418,39 +449,41 @@ async def monitor(test=False):
                                     LOG.debug(f"Не удалось получить unique_gift для {slug}: {e}")
                                     slug_owner_cache[slug] = None
 
+                        # 4. Достаем профиль
                         seller_info = None
                         if owner_id:
                             if owner_id in user_cache:
                                 seller_info = user_cache[owner_id]
                             else:
-                                try:
-                                    full_user = await request(functions.users.GetFullUserRequest(id=owner_id))
-                                    if full_user.users:
-                                        fu = full_user.full_user
-                                        u = full_user.users[0]
-                                        seller_info = {
-                                            'username': getattr(u, 'username', None),
-                                            'id': owner_id,
-                                            'level': getattr(fu, 'stars_rating', 1) or 1,
-                                            'nft_count': getattr(fu, 'stargifts_count', 0) or 0,
-                                            'premium': getattr(u, 'premium', False),
-                                            'send_paid_messages_stars': getattr(fu, 'send_paid_messages_stars', 0) or 0
-                                        }
-                                    else:
-                                        raise ValueError("No user object")
-                                    user_cache[owner_id] = seller_info
-                                except Exception as e:
-                                    LOG.debug(f"Не удалось получить профиль {owner_id}: {e}")
-                                    seller_info = {'username': None, 'id': owner_id, 'level': 1, 'nft_count': 0, 'premium': False, 'send_paid_messages_stars': 0}
-                                    user_cache[owner_id] = seller_info
+                                seller_info = get_main_seller_data(slug, owner_name)
+                                if not seller_info:
+                                    try:
+                                        full_user = await request(functions.users.GetFullUserRequest(id=owner_id))
+                                        if full_user.users:
+                                            fu = full_user.full_user
+                                            u = full_user.users[0]
+                                            seller_info = {
+                                                'username': getattr(u, 'username', None),
+                                                'id': owner_id,
+                                                'level': getattr(fu, 'stars_rating', 1) or 1,
+                                                'nft_count': getattr(fu, 'stargifts_count', 0) or 0,
+                                                'premium': getattr(u, 'premium', False),
+                                                'send_paid_messages_stars': getattr(fu, 'send_paid_messages_stars', 0) or 0
+                                            }
+                                        else:
+                                            raise ValueError("No user")
+                                    except Exception as e:
+                                        LOG.debug(f"Не удалось получить профиль {owner_id}: {e}")
+                                        seller_info = {'username': None, 'id': owner_id, 'level': '—', 'nft_count': '—', 'premium': False, 'send_paid_messages_stars': 0}
+                                user_cache[owner_id] = seller_info
 
-                        if seller_info and seller_info.get('nft_count', 0) > 5:
+                        if seller_info and isinstance(seller_info.get('nft_count'), int) and seller_info['nft_count'] > 5:
                             stats['nft_gt_5'] += 1
                             db.execute('INSERT OR IGNORE INTO seen VALUES (?,?)', key)
                             db.commit()
                             continue
                             
-                        card = market_card(gift, tz, rate, seller_info, floor)
+                        card = market_card(gift, tz, rate, seller_info, floor, owner_name)
                         if card is None:
                             stats['no_price_or_invalid'] += 1
                             continue
