@@ -241,17 +241,12 @@ async def handle_start(
     greeting_text = get_main_menu_text(sub, trial_msg)
     await message.answer(greeting_text, reply_markup=get_main_menu_keyboard(sub))
 
-    reviews_chat = (getattr(config, "reviews_chat_link", None) if config else None) or "https://t.me/+your_reviews_chat"
-    profits_chat_text = (
-        "Появился чат для ваших профитов с бота, и отзывах о нем, огромная просьба, "
-        f"скрины ваших профитов заливать сюда: {reviews_chat}"
-    )
     chat_builder = InlineKeyboardBuilder()
-    chat_builder.button(text="💬 Чат профитов и отзывов", url=reviews_chat)
+    chat_builder.button(text="📢 Наш канал новостей", url="https://t.me/swopkod")
     await message.answer(
-        profits_chat_text,
+        "📢 <b>Наш канал новостей</b>",
         reply_markup=chat_builder.as_markup(),
-        disable_web_page_preview=False,
+        disable_web_page_preview=True,
     )
     logger.info(f"Пользователь {chat_id} запустил бота (/start).")
 
@@ -2595,7 +2590,7 @@ async def main() -> None:
                 logger.critical(f"🔥 outbox_broadcaster_worker упал: {e}! Перезапуск через 2 сек...", exc_info=True)
                 await asyncio.sleep(2)
 
-    broadcaster_task = asyncio.create_task(broadcaster_supervisor())
+    broadcaster_task = asyncio.create_task(broadcaster_supervisor())# Market alerts now run in swop_market.py
     payment_task = asyncio.create_task(
         payment_checker_worker(bot, db, config)
     )
