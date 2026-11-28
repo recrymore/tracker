@@ -6,6 +6,8 @@ import logging
 import os
 import re
 import sqlite3
+from collections import Counter
+from decimal import ROUND_HALF_UP
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -33,26 +35,73 @@ def route(price):
     return next(row for row in ROUTES if row[0] is None or value < row[0])
 
 
+def onchain(gift):
+    # Either address signals blockchain ownership; host_id also denotes a hosted NFT.
+    return any(bool(getattr(gift, key, None)) for key in ('gift_address', 'owner_address', 'host_id'))
+
+
+def positive(value):
+    try:
+        d = Decimal(str(value))
+        return d if d.is_finite() and d > 0 else None
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+
+
 def prices(gift):
     stars = gram = None
     for amount in getattr(gift, 'resell_amount', None) or []:
         kind = type(amount).__name__
+        v = positive(getattr(amount, 'amount', None))
+        if v is None:
+            continue
         if kind == 'StarsTonAmount':
-            gram = Decimal(amount.amount) / Decimal(10**9)
+            gram = v / Decimal(10**9)
         elif kind == 'StarsAmount':
-            stars = amount.amount
+            stars = v
     return stars, gram
+
+
+def stars_rate(config):
+    # Telegram clients use cents per 1000 Stars and dollars per GRAM.
+    sell = positive(config.get('stars_usd_sell_rate_x1000'))
+    ton = positive(config.get('ton_usd_rate'))
+    return sell / Decimal(100000) / ton if sell and ton else None
+
+
+def json_tl(value):
+    kind = type(value).__name__
+    if kind == 'JsonObject':
+        return {x.key: json_tl(x.value) for x in value.value}
+    if kind == 'JsonArray':
+        return [json_tl(x) for x in value.value]
+    return getattr(value, 'value', None)
+
+
+def market_price(gift, rate):
+    stars, direct = prices(gift)
+    # Direct price is the actual listing amount when supplied by Telegram.
+    gram = direct if direct is not None else (stars * rate if stars is not None and rate is not None else None)
+    return stars, gram, direct is None and gram is not None
+
+
+def stable_key(gift):
+    # A changing conversion rate alone must not trigger a new notification.
+    stars, direct = prices(gift)
+    return f"S:{stars if stars is not None else '-'}|G:{direct if direct is not None else '-'}"
 
 
 def format_gram(value):
     return format(value, 'f').rstrip('0').rstrip('.') if '.' in format(value, 'f') else format(value, 'f')
 
 
-def market_card(gift, tz):
+def market_card(gift, tz, rate=None):
+    if onchain(gift):
+        return None
     slug = str(getattr(gift, 'slug', '') or '')
     if not re.fullmatch(r'[A-Za-z0-9_-]+', slug):
         return None
-    stars, gram = prices(gift)
+    stars, gram, estimated = market_price(gift, rate)
     if gram is None or route(gram) is None:
         return None
     model = backdrop = pattern = '—'
@@ -73,7 +122,8 @@ def market_card(gift, tz):
     url = f'https://t.me/nft/{slug}'
     title = esc(str(getattr(gift, 'title', 'Подарок') or 'Подарок'))
     num = esc(str(getattr(gift, 'num', '—')))
-    cost = (f'{stars} ★ · ' if stars is not None else '') + f'{format_gram(gram)} GRAM'
+    shown = gram.quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP) if estimated else gram
+    cost = (f'{stars} ★ · ' if stars is not None else '') + ('≈ ' if estimated else '') + f'{format_gram(shown)} GRAM'
     text = (
         '🎉 <b>Новый листинг</b>\n\n'
         f'🎁 <a href="{url}">{title} #{num}</a>\n'
@@ -151,7 +201,8 @@ async def monitor(test=False):
         cfg = {}
         if Path('config.yaml').exists():
             cfg = yaml.safe_load(Path('config.yaml').read_text(encoding='utf-8')) or {}
-        filters = [str(c).lower().strip() for c in cfg.get('collections', []) if str(c).strip()]
+        if cfg.get('collections'):
+            LOG.info('Список collections в config.yaml игнорируется: мониторинг всех коллекций.')
         tz = ZoneInfo(cfg.get('timezone', 'Europe/Kyiv'))
         pause = max(2.0, float(os.getenv('SWOP_SCAN_DELAY', '3')))
         # One authenticated account only; respect server flood waits.
@@ -159,7 +210,7 @@ async def monitor(test=False):
         await client.connect()
         if not await client.is_user_authorized():
             raise SystemExit('Сессия userbot не авторизована. Используйте собственную авторизованную сессию.')
-        db = sqlite3.connect('swop_public_seen.sqlite3')
+        db = sqlite3.connect('swop_public_seen_v2.sqlite3')
         db.execute('CREATE TABLE IF NOT EXISTS seen (slug TEXT NOT NULL, price TEXT NOT NULL, PRIMARY KEY(slug, price))')
         db.execute('CREATE TABLE IF NOT EXISTS initialized (collection TEXT PRIMARY KEY)')
         db.commit()
@@ -170,24 +221,47 @@ async def monitor(test=False):
                 except errors.FloodWaitError as exc:
                     LOG.warning('Telegram требует паузу %s сек.', exc.seconds)
                     await asyncio.sleep(exc.seconds + 1)
+        rate = None
+        cycle = 0
         while True:
+            cycle += 1
+            try:
+                app = await request(functions.help.GetAppConfigRequest(hash=0))
+                data = json_tl(getattr(app, 'config', None))
+                new_rate = stars_rate(data) if isinstance(data, dict) else None
+                if new_rate is not None:
+                    rate = new_rate
+                    LOG.info('Курс Telegram: 1 ★ ≈ %s GRAM', rate.quantize(Decimal('0.000001')))
+                else:
+                    LOG.warning('Курс Stars не получен; используется предыдущий, если доступен.')
+            except Exception as exc:
+                LOG.warning('Курс Stars: %s; используется предыдущий, если доступен.', type(exc).__name__)
             catalog = await request(functions.payments.GetStarGiftsRequest(hash=0))
-            ids = [g.id for g in getattr(catalog, 'gifts', []) if getattr(g, 'availability_resale', None) and (not filters or any(f == str(g.id) or f in str(getattr(g,'title','')).lower() for f in filters))]
+            collections = {g.id: str(getattr(g, 'title', None) or g.id) for g in getattr(catalog, 'gifts', []) if getattr(g, 'availability_resale', None)}
+            ids = list(collections)
             if not ids:
                 LOG.warning('Нет доступных коллекций. Повтор через 60 секунд.')
                 await asyncio.sleep(60)
                 continue
             LOG.info('Коллекций для сканирования: %s', len(ids))
-            for cid in ids:
+            totals = Counter()
+            for index, cid in enumerate(ids, 1):
+                stats = Counter()
                 try:
                     response = await request(functions.payments.GetResaleStarGiftsRequest(gift_id=cid, offset='', limit=100))
                     first = not db.execute('SELECT 1 FROM initialized WHERE collection=?', (str(cid),)).fetchone()
                     for gift in getattr(response, 'gifts', []) or []:
-                        card = market_card(gift, tz)
-                        if card is None:
+                        stats['received'] += 1
+                        if onchain(gift):
+                            stats['onchain'] += 1
                             continue
+                        card = market_card(gift, tz, rate)
+                        if card is None:
+                            stats['no_price_or_invalid'] += 1
+                            continue
+                        stats['eligible'] += 1
                         slug, gram, text, url = card
-                        key = (slug, format_gram(gram))
+                        key = (slug, stable_key(gift))
                         if db.execute('SELECT 1 FROM seen WHERE slug=? AND price=?', key).fetchone():
                             continue
                         if not first:
@@ -199,18 +273,22 @@ async def monitor(test=False):
                                     break
                                 except TelegramRetryAfter as exc:
                                     await asyncio.sleep(exc.retry_after + 1)
+                            stats['sent'] += 1
                             LOG.info('%s: %s GRAM → %s', slug, format_gram(gram), label)
                             await asyncio.sleep(3.2)
                         db.execute('INSERT OR IGNORE INTO seen VALUES (?,?)', key)
                         db.commit()
-                    if first:
+                    if first and rate is not None:
                         db.execute('INSERT OR IGNORE INTO initialized VALUES (?)', (str(cid),))
                         db.commit()
                 except errors.SessionRevokedError:
                     raise SystemExit('Сессия Telegram отозвана. Мониторинг остановлен.')
                 except Exception as exc:
                     LOG.warning('Коллекция %s: ошибка %s; повтор в следующем цикле.', cid, type(exc).__name__)
+                totals.update(stats)
+                LOG.info('[%s/%s] %s | получено=%s, onchain=%s, без цены/некорр.=%s, подходят=%s, отправлено=%s', index, len(ids), collections[cid], stats['received'], stats['onchain'], stats['no_price_or_invalid'], stats['eligible'], stats['sent'])
                 await asyncio.sleep(pause)
+            LOG.info('Обход %s завершён: %s', cycle, dict(totals))
     finally:
         if db is not None:
             db.close()
