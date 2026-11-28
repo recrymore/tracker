@@ -345,6 +345,8 @@ async def monitor(test=False):
                     response = await request(functions.payments.GetResaleStarGiftsRequest(gift_id=cid, offset='', limit=100))
                     first = not db.execute('SELECT 1 FROM initialized WHERE collection=?', (str(cid),)).fetchone()
                     
+                    users_map = {u.id: u for u in getattr(response, 'users', []) if hasattr(u, 'id')}
+                    
                     floor = None
                     floor_checked = False
                     
@@ -380,12 +382,27 @@ async def monitor(test=False):
                             stats['no_floor'] += 1
                             continue
                             
-                        owner_id = getattr(gift, 'owner_id', None)
-                        if isinstance(owner_id, int):
-                            pass
-                        elif owner_id is not None:
-                            owner_id = getattr(owner_id, 'user_id', None) or getattr(owner_id, 'channel_id', None)
-                            
+                        owner_id = getattr(getattr(gift, "owner_id", None), "user_id", None)
+                        owner_name = (getattr(gift, "owner_name", "") or "").strip()
+                        
+                        if not owner_id:
+                            for attr in getattr(gift, "attributes", []):
+                                if type(attr).__name__ == "StarGiftAttributeOriginalDetails" or hasattr(attr, "recipient_id"):
+                                    rec_peer = getattr(attr, "recipient_id", None)
+                                    if rec_peer:
+                                        owner_id = getattr(rec_peer, "user_id", None)
+                                    break
+                                    
+                        if not owner_id and owner_name:
+                            for u in users_map.values():
+                                fn = (getattr(u, "first_name", "") or "").strip()
+                                ln = (getattr(u, "last_name", "") or "").strip()
+                                un = (getattr(u, "username", "") or "").strip()
+                                full = f"{fn} {ln}".strip()
+                                if owner_name.lower() == full.lower() or owner_name.lower().lstrip("@") == un.lower():
+                                    owner_id = u.id
+                                    break
+                                    
                         if not owner_id and slug:
                             if slug in slug_owner_cache:
                                 owner_id = slug_owner_cache[slug]
@@ -394,9 +411,7 @@ async def monitor(test=False):
                                     unique_gift = await request(functions.payments.GetUniqueStarGiftRequest(slug=slug))
                                     gift_obj = getattr(unique_gift, 'gift', unique_gift)
                                     peer = getattr(gift_obj, 'owner_id', None)
-                                    if isinstance(peer, int):
-                                        owner_id = peer
-                                    elif peer is not None:
+                                    if peer:
                                         owner_id = getattr(peer, 'user_id', None) or getattr(peer, 'channel_id', None)
                                     slug_owner_cache[slug] = owner_id
                                 except Exception as e:
@@ -410,22 +425,24 @@ async def monitor(test=False):
                             else:
                                 try:
                                     full_user = await request(functions.users.GetFullUserRequest(id=owner_id))
-                                    if not full_user.users:
-                                        raise ValueError("No user object returned")
-                                    user = full_user.users[0]
-                                    seller_info = {
-                                        'username': getattr(user, 'username', None),
-                                        'id': owner_id,
-                                        'level': getattr(full_user.full_user, 'stars_rating', 1) or 1,
-                                        'nft_count': getattr(full_user.full_user, 'stargifts_count', 0) or 0,
-                                        'premium': getattr(user, 'premium', False),
-                                        'send_paid_messages_stars': getattr(full_user.full_user, 'send_paid_messages_stars', 0) or 0
-                                    }
+                                    if full_user.users:
+                                        fu = full_user.full_user
+                                        u = full_user.users[0]
+                                        seller_info = {
+                                            'username': getattr(u, 'username', None),
+                                            'id': owner_id,
+                                            'level': getattr(fu, 'stars_rating', 1) or 1,
+                                            'nft_count': getattr(fu, 'stargifts_count', 0) or 0,
+                                            'premium': getattr(u, 'premium', False),
+                                            'send_paid_messages_stars': getattr(fu, 'send_paid_messages_stars', 0) or 0
+                                        }
+                                    else:
+                                        raise ValueError("No user object")
                                     user_cache[owner_id] = seller_info
                                 except Exception as e:
-                                    LOG.warning(f"Не удалось получить профиль {owner_id}: {e}")
-                                    seller_info = None
-                                    user_cache[owner_id] = None
+                                    LOG.debug(f"Не удалось получить профиль {owner_id}: {e}")
+                                    seller_info = {'username': None, 'id': owner_id, 'level': 1, 'nft_count': 0, 'premium': False, 'send_paid_messages_stars': 0}
+                                    user_cache[owner_id] = seller_info
 
                         if seller_info and seller_info.get('nft_count', 0) > 5:
                             stats['nft_gt_5'] += 1
