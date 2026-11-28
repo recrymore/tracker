@@ -9,7 +9,6 @@ import random
 import math
 import re
 import sqlite3
-import unicodedata
 from collections import Counter
 from decimal import ROUND_HALF_UP
 from datetime import datetime
@@ -31,57 +30,19 @@ ROUTES = (
 NEWS_URL = 'https://t.me/swopkod'
 LOG = logging.getLogger('swop')
 
+# Подключение к основной БД, которую наполняет userbot.py
 MAIN_DB = None
 if os.path.exists('gifts_monitor.db'):
     try:
-        MAIN_DB = sqlite3.connect('file:gifts_monitor.db?mode=ro', uri=True, check_same_thread=False)
+        MAIN_DB = sqlite3.connect('gifts_monitor.db', check_same_thread=False)
         MAIN_DB.row_factory = sqlite3.Row
         LOG.info("Успешно подключено к gifts_monitor.db для чтения кэша продавцов.")
     except Exception as e:
         LOG.warning(f"Не удалось подключиться к gifts_monitor.db: {e}")
 
 
-def normalize_seller_name(text):
-    if not text:
-        return ""
-    norm = unicodedata.normalize("NFKD", str(text))
-    cleaned = re.sub(r'[\U00010000-\U0010ffff]', '', norm)
-    cleaned = re.sub(r'[#|★⚡👑💎•ツ✓✔\[\]\(\)\<\>\"\'`]', ' ', cleaned)
-    cleaned = re.sub(r'[\u200b-\u200f\ufe00-\ufe0f\u206a-\u206f]', '', cleaned)
-    return " ".join(cleaned.split()).lower()
-
-
-def verify_seller_name(owner_name, seller_data):
-    if not owner_name or not seller_data:
-        return False
-    if isinstance(seller_data, dict):
-        fn = (seller_data.get("first_name") or "").strip()
-        ln = (seller_data.get("last_name") or "").strip()
-        u = (seller_data.get("username") or "").strip().lower().lstrip("@")
-    else:
-        fn = (getattr(seller_data, "first_name", "") or "").strip()
-        ln = (getattr(seller_data, "last_name", "") or "").strip()
-        u = (getattr(seller_data, "username", "") or "").strip().lower().lstrip("@")
-
-    full = f"{fn} {ln}".strip()
-    on_clean = owner_name.strip()
-    on_lower = on_clean.lower()
-
-    if on_lower == full.lower(): return True
-    if not ln and on_lower == fn.lower(): return True
-    if u and on_lower.lstrip("@") == u: return True
-
-    on_norm = normalize_seller_name(on_clean)
-    full_norm = normalize_seller_name(full)
-    fn_norm = normalize_seller_name(fn)
-
-    if on_norm and full_norm and on_norm == full_norm: return True
-    if not ln and on_norm and fn_norm and on_norm == fn_norm: return True
-    if u and on_norm and on_norm == u: return True
-    return False
-
-
-def get_db_seller(slug, owner_name):
+def get_main_seller_data(slug, owner_name):
+    """Берет данные продавца из основной базы (gift_registry / seller_cache)."""
     if not MAIN_DB:
         return None
     try:
@@ -89,79 +50,53 @@ def get_db_seller(slug, owner_name):
             row = MAIN_DB.execute("SELECT data FROM gift_registry WHERE slug=?", (slug,)).fetchone()
             if row and row['data']:
                 data = json.loads(row['data'])
-                if verify_seller_name(owner_name, data):
-                    return data
+                return data
+        
         if owner_name:
+            clean_name = owner_name.strip().lower()
             rows = MAIN_DB.execute("SELECT data FROM seller_cache").fetchall()
             for r in rows:
                 data = json.loads(r['data'])
-                if verify_seller_name(owner_name, data):
+                fn = (data.get('first_name') or '').strip().lower()
+                ln = (data.get('last_name') or '').strip().lower()
+                un = (data.get('username') or '').strip().lower()
+                full = f"{fn} {ln}".strip()
+                if clean_name == full or clean_name == fn or clean_name == un:
                     return data
-    except Exception:
-        pass
+    except Exception as e:
+        LOG.debug(f"Ошибка чтения из основной БД: {e}")
     return None
 
 
-async def resolve_seller(client, gift, users_map):
-    slug = str(getattr(gift, 'slug', '') or '')
-    owner_name = (getattr(gift, 'owner_name', '') or '').strip()
+def verify_name_match(owner_name, user_obj):
+    """Сверяет серое имя с профилем пользователя."""
+    if not owner_name or not user_obj:
+        return False
     
-    if not owner_name:
-        return None, None
-
-    # 1. База
-    db_data = get_db_seller(slug, owner_name)
-    if db_data:
-        return db_data, db_data.get('seller_id') or db_data.get('id')
-
-    # 2. users_map
-    for u in users_map.values():
-        if verify_seller_name(owner_name, u):
-            return await fetch_profile(client, u.id, u), u.id
-
-    # 3. Прямой owner_id
-    owner_id = getattr(getattr(gift, 'owner_id', None), 'user_id', None)
-    if owner_id:
-        u = users_map.get(owner_id)
-        info = await fetch_profile(client, owner_id, u)
-        if info and verify_seller_name(owner_name, info):
-            return info, owner_id
-
-    # 4. ResolveUsername
-    if re.match(r'^[a-zA-Z0-9_]{4,32}$', owner_name):
-        try:
-            res = await client(functions.contacts.ResolveUsernameRequest(username=owner_name))
-            if res and getattr(res, 'users', None):
-                u = res.users[0]
-                if verify_seller_name(owner_name, u):
-                    return await fetch_profile(client, u.id, u), u.id
-        except Exception:
-            pass
-
-    # 5. UniqueStarGift
-    if slug:
-        try:
-            card_res = await client(functions.payments.GetUniqueStarGiftRequest(slug=slug))
-            c_owner = getattr(getattr(card_res, 'gift', card_res), 'owner_id', None)
-            c_uid = getattr(c_owner, 'user_id', None)
-            if c_uid:
-                u = next((x for x in getattr(card_res, 'users', []) if x.id == c_uid), None)
-                info = await fetch_profile(client, c_uid, u)
-                if info and verify_seller_name(owner_name, info):
-                    return info, c_uid
-            for u in getattr(card_res, 'users', []):
-                if verify_seller_name(owner_name, u):
-                    return await fetch_profile(client, u.id, u), u.id
-        except Exception:
-            pass
-
-    return None, None
+    if isinstance(user_obj, dict):
+        fn = (user_obj.get('first_name') or '').strip()
+        ln = (user_obj.get('last_name') or '').strip()
+        un = (user_obj.get('username') or '').strip()
+    else:
+        fn = (getattr(user_obj, 'first_name', '') or '').strip()
+        ln = (getattr(user_obj, 'last_name', '') or '').strip()
+        un = (getattr(user_obj, 'username', '') or '').strip()
+    
+    full = f"{fn} {ln}".strip()
+    on_clean = owner_name.strip().lower()
+    
+    if on_clean == full.lower(): return True
+    if on_clean == fn.lower() and not ln: return True
+    if on_clean.lstrip('@') == un.lower(): return True
+    return False
 
 
-async def fetch_profile(client, user_id, user_obj=None):
+async def fetch_full_profile(client, user_id, user_obj=None):
+    """Запрашивает полный профиль пользователя (уровень, NFT, Premium)."""
     input_user = None
     if user_obj and getattr(user_obj, 'access_hash', None):
         input_user = types.InputUser(user_id=user_id, access_hash=user_obj.access_hash)
+    
     if not input_user:
         try:
             input_user = await client.get_input_entity(user_id)
@@ -173,38 +108,111 @@ async def fetch_profile(client, user_id, user_obj=None):
             full_user = await client(functions.users.GetFullUserRequest(id=input_user))
             if full_user.users:
                 fu = full_user.full_user
-                u = next((x for x in full_user.users if x.id == user_id), full_user.users[0])
+                u = full_user.users[0]
                 
+                if u.id != user_id:
+                    u = next((x for x in full_user.users if x.id == user_id), u)
+
                 stars_rating = getattr(fu, 'stars_rating', None)
                 level = getattr(stars_rating, 'level', None) if stars_rating else None
                 
                 return {
                     'username': getattr(u, 'username', None),
                     'id': user_id,
-                    'seller_id': user_id,
-                    'first_name': getattr(u, 'first_name', ''),
-                    'last_name': getattr(u, 'last_name', ''),
                     'level': level if level is not None else 1,
                     'nft_count': getattr(fu, 'stargifts_count', 0) or 0,
                     'premium': getattr(u, 'premium', False),
                     'send_paid_messages_stars': getattr(fu, 'send_paid_messages_stars', 0) or 0
                 }
-        except Exception:
-            pass
-            
+        except Exception as e:
+            LOG.debug(f"Ошибка получения профиля {user_id}: {e}")
+    
+    # Fallback на базовый объект, если GetFullUser упал
     if user_obj:
         return {
             'username': getattr(user_obj, 'username', None),
             'id': user_id,
-            'seller_id': user_id,
-            'first_name': getattr(user_obj, 'first_name', ''),
-            'last_name': getattr(user_obj, 'last_name', ''),
             'level': 1,
             'nft_count': 0,
             'premium': getattr(user_obj, 'premium', False),
             'send_paid_messages_stars': 0
         }
     return None
+
+
+async def resolve_seller(client, gift, users_map):
+    """Каскадный резолвер владельца по серому имени (как в userbot.py)."""
+    slug = str(getattr(gift, 'slug', '') or '')
+    owner_name = (getattr(gift, 'owner_name', '') or '').strip()
+    
+    # 1. Проверка основной БД (gift_registry / seller_cache)
+    db_data = get_main_seller_data(slug, owner_name)
+    if db_data:
+        s_id = db_data.get('seller_id') or db_data.get('id')
+        return db_data, s_id
+
+    # 2. Прямой owner_id
+    owner_id = getattr(getattr(gift, 'owner_id', None), 'user_id', None)
+    if owner_id:
+        u = users_map.get(owner_id)
+        info = await fetch_full_profile(client, owner_id, u)
+        if info and (not owner_name or verify_name_match(owner_name, info)):
+            return info, owner_id
+
+    # 3. Поиск в users_map по имени
+    if owner_name:
+        for u in users_map.values():
+            if verify_name_match(owner_name, u):
+                info = await fetch_full_profile(client, u.id, u)
+                if info:
+                    return info, u.id
+
+    # 4. ResolveUsername (если ник похож на юзернейм)
+    if owner_name and re.match(r'^[a-zA-Z0-9_]{4,32}$', owner_name):
+        try:
+            res = await client(functions.contacts.ResolveUsernameRequest(username=owner_name))
+            if res and getattr(res, 'users', None):
+                u = res.users[0]
+                info = await fetch_full_profile(client, u.id, u)
+                if info:
+                    return info, u.id
+        except Exception:
+            pass
+
+    # 5. GetUniqueStarGift (карточка лота)
+    if slug:
+        try:
+            card_res = await client(functions.payments.GetUniqueStarGiftRequest(slug=slug))
+            gift_obj = getattr(card_res, 'gift', card_res)
+            c_owner = getattr(getattr(gift_obj, 'owner_id', None), 'user_id', None)
+            if c_owner:
+                u = next((x for x in getattr(card_res, 'users', []) if x.id == c_owner), None)
+                info = await fetch_full_profile(client, c_owner, u)
+                if info and (not owner_name or verify_name_match(owner_name, info)):
+                    return info, c_owner
+            
+            if hasattr(card_res, 'users'):
+                for u in card_res.users:
+                    if verify_name_match(owner_name, u):
+                        info = await fetch_full_profile(client, u.id, u)
+                        if info:
+                            return info, u.id
+        except Exception:
+            pass
+
+    # 6. Глобальный поиск
+    if owner_name:
+        try:
+            search_res = await client(functions.contacts.SearchRequest(q=owner_name, limit=5, broadcasts=False, bots=False))
+            for u in getattr(search_res, 'users', []):
+                if verify_name_match(owner_name, u):
+                    info = await fetch_full_profile(client, u.id, u)
+                    if info:
+                        return info, u.id
+        except Exception:
+            pass
+
+    return None, None
 
 
 def shuffled_ids(collections):
@@ -494,11 +502,11 @@ async def monitor(test=False):
 
         rate = None
         cycle = 0
-        resolved_cache = {}
+        resolved_cache = {}  # Кэш резолва {slug: (seller_info, owner_id)}
         
         while True:
             cycle += 1
-            resolved_cache.clear()
+            resolved_cache.clear()  # Чистим кэш раз в цикл
             
             try:
                 app = await request(functions.help.GetAppConfigRequest(hash=0))
@@ -565,13 +573,14 @@ async def monitor(test=False):
                             stats['no_floor'] += 1
                             continue
                             
-                        owner_name = (getattr(gift, 'owner_name', '') or '').strip()
+                        # Достаем инфу о продавце
                         if slug in resolved_cache:
                             seller_info, owner_id = resolved_cache[slug]
                         else:
                             seller_info, owner_id = await resolve_seller(client, gift, users_map)
                             resolved_cache[slug] = (seller_info, owner_id)
 
+                        # Фильтр NFT > 5
                         nft_c = seller_info.get('nft_count', seller_info.get('nft_gifts_count', 0)) if seller_info else 0
                         if isinstance(nft_c, int) and nft_c > 5:
                             stats['nft_gt_5'] += 1
@@ -579,6 +588,7 @@ async def monitor(test=False):
                             db.commit()
                             continue
 
+                        owner_name = (getattr(gift, 'owner_name', '') or '').strip()
                         card = market_card(gift, tz, rate, seller_info, floor, owner_name)
                         if card is None:
                             stats['no_price_or_invalid'] += 1
