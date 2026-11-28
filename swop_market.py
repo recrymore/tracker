@@ -1,4 +1,7 @@
 """Public Telegram gift-market alerts into five forum topics. No seller profiling."""
+from database import verify_seller_name, has_gift_on_profile, find_best_profile_gift
+from telethon.tl import types
+from telethon import functions, errors
 import argparse
 import asyncio
 import html
