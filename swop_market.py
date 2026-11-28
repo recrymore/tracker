@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 from telethon.tl import types
 from telethon import functions, errors
 # Импортируем строгие проверки из твоего database.py
-from database import verify_seller_name, has_gift_on_profile
+from database import verify_seller_name
 
 CHAT_ID = -1006051447834
 ROUTES = (
@@ -44,7 +44,7 @@ if os.path.exists('gifts_monitor.db'):
 
 
 async def fetch_full_profile(client, user_id, user_obj=None):
-    """Запрашивает полный профиль пользователя (уровень, NFT, Premium, profile_gifts)."""
+    """Запрашивает полный профиль пользователя (уровень, NFT, Premium)."""
     input_user = None
     if user_obj and getattr(user_obj, 'access_hash', None):
         input_user = types.InputUser(user_id=user_id, access_hash=user_obj.access_hash)
@@ -68,41 +68,6 @@ async def fetch_full_profile(client, user_id, user_obj=None):
         stars_rating = getattr(fu, 'stars_rating', None)
         level = getattr(stars_rating, 'level', None) if stars_rating else None
 
-        nft_count = getattr(fu, 'stargifts_count', 0) or 0
-        profile_gifts = []
-
-        if nft_count > 0:
-            try:
-                input_peer = types.InputPeerUser(user_id=user_id, access_hash=input_user.access_hash)
-                saved_res = await client(functions.payments.GetSavedStarGiftsRequest(
-                    peer=input_peer, offset="", limit=15, exclude_unlimited=True
-                ))
-                for sg in getattr(saved_res, "gifts", []) or []:
-                    g_inner = getattr(sg, "gift", None)
-                    if not g_inner:
-                        continue
-                    is_unique = isinstance(g_inner, types.StarGiftUnique) or bool(getattr(g_inner, "slug", None))
-                    if not is_unique:
-                        continue
-                    g_slug = (getattr(g_inner, "slug", "") or "").strip()
-                    if not g_slug:
-                        continue
-
-                    p_stars = None
-                    for amt in getattr(g_inner, "resell_amount", []) or []:
-                        if isinstance(amt, types.StarsAmount):
-                            p_stars = amt.amount
-                            break
-
-                    profile_gifts.append({
-                        "slug": g_slug,
-                        "num": getattr(g_inner, "num", None),
-                        "title": (getattr(g_inner, "title", "") or "").strip(),
-                        "on_sale": bool(p_stars and p_stars > 0)
-                    })
-            except Exception as e:
-                LOG.debug(f"Ошибка получения profile_gifts для {user_id}: {e}")
-
         return {
             'username': getattr(u, 'username', None),
             'id': user_id,
@@ -110,10 +75,9 @@ async def fetch_full_profile(client, user_id, user_obj=None):
             'first_name': getattr(u, 'first_name', ''),
             'last_name': getattr(u, 'last_name', ''),
             'level': level if level is not None else 1,
-            'nft_count': nft_count,
+            'nft_count': getattr(fu, 'stargifts_count', 0) or 0,
             'premium': getattr(u, 'premium', False),
             'send_paid_messages_stars': getattr(fu, 'send_paid_messages_stars', 0) or 0,
-            'profile_gifts': profile_gifts
         }
     except Exception as e:
         LOG.debug(f"Ошибка fetch_full_profile для {user_id}: {e}")
@@ -129,17 +93,16 @@ async def fetch_full_profile(client, user_id, user_obj=None):
             'nft_count': 0,
             'premium': getattr(user_obj, 'premium', False),
             'send_paid_messages_stars': 0,
-            'profile_gifts': []
         }
     return None
 
 
 async def resolve_seller(client, gift, users_map):
-    """Каскадный резолвер продавца (как в userbot.py)."""
+    """Каскадный резолвер продавца без строгих ограничений на витрину."""
     slug = str(getattr(gift, 'slug', '') or '')
     owner_name = (getattr(gift, 'owner_name', '') or '').strip()
     
-    # 1. База
+    # 1. База (gift_registry / seller_cache)
     if slug and MAIN_DB:
         try:
             row = MAIN_DB.execute("SELECT data FROM gift_registry WHERE slug=?", (slug,)).fetchone()
@@ -178,10 +141,11 @@ async def resolve_seller(client, gift, users_map):
                 if info:
                     return info, u.id
 
-    # 5. ResolveUsername (если ник похож на юзернейм)
-    if owner_name and re.match(r'^[a-zA-Z0-9_]{4,32}$', owner_name):
+    # 5. ResolveUsername (пробуем даже если имя странное)
+    if owner_name:
+        clean_uname = owner_name.lstrip("@").strip()
         try:
-            res = await client(functions.contacts.ResolveUsernameRequest(username=owner_name))
+            res = await client(functions.contacts.ResolveUsernameRequest(username=clean_uname))
             if res and getattr(res, 'users', None):
                 for u in res.users:
                     if verify_seller_name(owner_name, u):
@@ -191,7 +155,7 @@ async def resolve_seller(client, gift, users_map):
         except Exception:
             pass
 
-    # 6. GetUniqueStarGiftRequest (ищем среди участников карточки)
+    # 6. GetUniqueStarGiftRequest (ищем среди участников карточки лота)
     if slug:
         try:
             card_res = await client(functions.payments.GetUniqueStarGiftRequest(slug=slug))
