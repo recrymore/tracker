@@ -95,6 +95,28 @@ def format_gram(value):
     return format(value, 'f').rstrip('0').rstrip('.') if '.' in format(value, 'f') else format(value, 'f')
 
 
+def collection_floor(gifts, rate):
+    """Minimum comparable public asking price, excluding on-chain gifts."""
+    values = []
+    for gift in gifts:
+        if onchain(gift):
+            continue
+        stars, gram, estimated = market_price(gift, rate)
+        if gram is None:
+            if stars is not None:  # cannot compare all available currencies safely
+                return None
+            continue
+        values.append((gram, estimated))
+    return min(values, key=lambda item: (item[0], item[1])) if values else None
+
+
+def with_floor(text, floor):
+    gram, estimated = floor
+    shown = gram.quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP) if estimated else gram
+    line = '📊 Флор коллекции: <b>' + ('≈ ' if estimated else '') + format_gram(shown) + ' GRAM</b>'
+    return text.replace('\n\n🧩', '\n' + line + '\n\n🧩', 1)
+
+
 def market_card(gift, tz, rate=None):
     if onchain(gift):
         return None
@@ -221,6 +243,27 @@ async def monitor(test=False):
                 except errors.FloodWaitError as exc:
                     LOG.warning('Telegram требует паузу %s сек.', exc.seconds)
                     await asyncio.sleep(exc.seconds + 1)
+        async def fetch_floor(cid, rate):
+            # Price-ordered requests are separate from newest/price-changed listings.
+            # Inspect up to 3 pages if the cheapest page has no non-chain priced gifts.
+            offset = ''
+            for _ in range(3):
+                await asyncio.sleep(pause)
+                result = await request(functions.payments.GetResaleStarGiftsRequest(
+                    gift_id=cid, offset=offset, limit=100, sort_by_price=True))
+                gifts = getattr(result, 'gifts', []) or []
+                # Do not guess when a comparable price is unavailable.
+                if rate is None and any(not onchain(g) and prices(g)[0] is not None and prices(g)[1] is None for g in gifts):
+                    return None
+                floor = collection_floor(gifts, rate)
+                if floor is not None:
+                    return floor
+                next_offset = getattr(result, 'next_offset', None)
+                if not next_offset or next_offset == offset:
+                    break
+                offset = next_offset
+            return None
+
         rate = None
         cycle = 0
         while True:
@@ -250,6 +293,8 @@ async def monitor(test=False):
                 try:
                     response = await request(functions.payments.GetResaleStarGiftsRequest(gift_id=cid, offset='', limit=100))
                     first = not db.execute('SELECT 1 FROM initialized WHERE collection=?', (str(cid),)).fetchone()
+                    floor = None
+                    floor_checked = False
                     for gift in getattr(response, 'gifts', []) or []:
                         stats['received'] += 1
                         if onchain(gift):
@@ -265,7 +310,14 @@ async def monitor(test=False):
                         if db.execute('SELECT 1 FROM seen WHERE slug=? AND price=?', key).fetchone():
                             continue
                         if not first:
-                            _, name, thread, label = route(gram)
+                            if not floor_checked:
+                                floor = await fetch_floor(cid, rate)
+                                floor_checked = True
+                            if floor is None:
+                                stats['no_floor'] += 1
+                                continue  # do not mark as seen; retry next cycle if still available
+                            _, name, thread, label = route(floor[0])
+                            text = with_floor(text, floor)
                             keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='🔗 Открыть на маркете', url=url)]])
                             while True:
                                 try:
@@ -274,7 +326,7 @@ async def monitor(test=False):
                                 except TelegramRetryAfter as exc:
                                     await asyncio.sleep(exc.retry_after + 1)
                             stats['sent'] += 1
-                            LOG.info('%s: %s GRAM → %s', slug, format_gram(gram), label)
+                            LOG.info('%s: цена=%s GRAM, флор=%s GRAM → %s', slug, format_gram(gram), format_gram(floor[0]), label)
                             await asyncio.sleep(3.2)
                         db.execute('INSERT OR IGNORE INTO seen VALUES (?,?)', key)
                         db.commit()
@@ -286,7 +338,7 @@ async def monitor(test=False):
                 except Exception as exc:
                     LOG.warning('Коллекция %s: ошибка %s; повтор в следующем цикле.', cid, type(exc).__name__)
                 totals.update(stats)
-                LOG.info('[%s/%s] %s | получено=%s, onchain=%s, без цены/некорр.=%s, подходят=%s, отправлено=%s', index, len(ids), collections[cid], stats['received'], stats['onchain'], stats['no_price_or_invalid'], stats['eligible'], stats['sent'])
+                LOG.info('[%s/%s] %s | получено=%s, onchain=%s, без цены/некорр.=%s, подходят=%s, без флора=%s, отправлено=%s', index, len(ids), collections[cid], stats['received'], stats['onchain'], stats['no_price_or_invalid'], stats['eligible'], stats['no_floor'], stats['sent'])
                 await asyncio.sleep(pause)
             LOG.info('Обход %s завершён: %s', cycle, dict(totals))
     finally:
