@@ -302,6 +302,66 @@ async def handle_start(
 
     logger.info(f"Пользователь {chat_id} запустил бота (/start).")
 
+@router.callback_query(F.data == "group:check")
+async def handle_group_check(
+    callback: types.CallbackQuery,
+    db: Database,
+    config: Optional[AppConfig] = None
+) -> None:
+    user_id = callback.from_user.id
+
+    if not await check_group_member(callback.bot, user_id):
+        await callback.answer(
+            "❌ Ты ещё не вступил в группу. Вступи и попробуй снова.",
+            show_alert=True
+        )
+        return
+
+    await callback.answer("✅ Подписка подтверждена!")
+
+    if not isinstance(callback.message, types.Message):
+        return
+
+    chat_id = user_id
+    sub = await db.get_subscriber(chat_id)
+
+    if not sub:
+        sub = await db.upsert_subscriber(
+            chat_id=chat_id,
+            username=callback.from_user.username,
+            first_name=callback.from_user.first_name,
+            last_name=callback.from_user.last_name,
+        )
+
+    trial_msg = ""
+    trial_hours = getattr(config, "trial_hours", 0) if config else 0
+
+    if trial_hours > 0 and not sub.has_used_trial:
+        success, until_date = await db.activate_trial(chat_id, trial_hours)
+        if success:
+            trial_msg = (
+                f"\n\n🎁 <b>Вам начислен бесплатный пробный период на {trial_hours} ч.!</b>\n"
+                f"Доступ открыт до: <b>{format_datetime_msk(until_date)}</b>."
+            )
+            sub = await db.get_subscriber(chat_id) or sub
+
+    await callback.message.answer(
+        get_main_menu_text(sub, trial_msg),
+        reply_markup=get_main_menu_keyboard(sub)
+    )
+
+    chat_builder = InlineKeyboardBuilder()
+    chat_builder.button(
+        text="📢 Наш канал новостей",
+        url="https://t.me/swopkod"
+    )
+
+    await callback.message.answer(
+        "📢 <b>Наш канал новостей</b>",
+        reply_markup=chat_builder.as_markup(),
+        disable_web_page_preview=True
+    )
+
 @router.message(Command("stop"))
 async def handle_stop(message: types.Message, db: Database) -> None:
     """Команда /stop — отключение рассылки для пользователя."""
