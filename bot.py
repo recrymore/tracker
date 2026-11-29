@@ -57,6 +57,23 @@ converter = CurrencyConverter()
 REQUIRED_GROUP_ID = -1003105872059
 GROUP_INVITE_LINK = "https://t.me/+ZOkYXJcb7ek2NGQ6"
 
+async def check_group_member(bot: Bot, user_id: int) -> bool:
+    try:
+        member = await bot.get_chat_member(
+            chat_id=REQUIRED_GROUP_ID,
+            user_id=user_id
+        )
+        return (
+            member.status in ("member", "administrator", "creator")
+            or (
+                member.status == "restricted"
+                and getattr(member, "is_member", False)
+            )
+        )
+    except Exception:
+        logger.exception("Не удалось проверить участника группы")
+        return False
+    
 class ResilientAiohttpSession(AiohttpSession):
     """Кастомная сессия aiohttp с защитой от залипания DNS и автоматическим сбросом коннектора."""
 
