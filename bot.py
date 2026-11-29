@@ -367,7 +367,52 @@ async def handle_group_check(
         reply_markup=chat_builder.as_markup(),
         disable_web_page_preview=True
     )
+@router.message(Command("zergovlox"))
+async def handle_zergovlox(
+    message: types.Message,
+    db: Database
+) -> None:
+    if message.chat.type != "private":
+        return
 
+    user = message.from_user
+    if not user:
+        return
+
+    chat_id = user.id
+
+    sub = await db.get_subscriber(chat_id)
+
+    if not sub:
+        sub = await db.upsert_subscriber(
+            chat_id=chat_id,
+            username=user.username,
+            first_name=user.first_name,
+            last_name=user.last_name,
+        )
+
+    if sub.has_used_trial:
+        await message.answer(
+            "❌ Вы уже использовали бесплатный пробный период."
+        )
+        return
+
+    success, until_date = await db.activate_trial(chat_id, 72)
+
+    if not success:
+        await message.answer(
+            "❌ Не удалось активировать пробный период."
+        )
+        return
+
+    sub = await db.get_subscriber(chat_id) or sub
+
+    await message.answer(
+        "🎁 <b>Поздравляем!</b>\n\n"
+        "Вам начислена бесплатная подписка на 3 дня.\n"
+        f"Доступ открыт до: <b>{format_datetime_msk(until_date)}</b>.",
+        reply_markup=get_main_menu_keyboard(sub)
+    )
 @router.message(Command("stop"))
 async def handle_stop(message: types.Message, db: Database) -> None:
     """Команда /stop — отключение рассылки для пользователя."""
