@@ -54,6 +54,8 @@ from aiogram.client.session.aiohttp import AiohttpSession
 router = Router()
 converter = CurrencyConverter()
 
+REQUIRED_GROUP_ID = -1003105872059
+GROUP_INVITE_LINK = "https://t.me/+ZOkYXJcb7ek2NGQ6"
 
 class ResilientAiohttpSession(AiohttpSession):
     """Кастомная сессия aiohttp с защитой от залипания DNS и автоматическим сбросом коннектора."""
