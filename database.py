@@ -186,7 +186,7 @@ class Database:
         self._alerted_sellers: Dict[int, float] = {}
         self._name_to_seller_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
-    async def init_db(self) -> None:
+        async def init_db(self) -> None:
         """Инициализация базы данных SQLite с поддержкой многопроцессного режима (WAL)."""
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute("PRAGMA journal_mode=WAL;")
@@ -196,17 +196,6 @@ class Database:
             # Таблица подписчиков бота
             await db.execute(
                 """
-                            # Добавляем поле акции, если база данных была создана раньше
-            async with db.execute("PRAGMA table_info(subscribers)") as cursor:
-                columns = [row[1] for row in await cursor.fetchall()]
-
-            if "has_used_zergovlox" not in columns:
-                await db.execute(
-                    "ALTER TABLE subscribers ADD COLUMN has_used_zergovlox BOOLEAN DEFAULT 0"
-                )
-
-            await db.commit()
-                
                 CREATE TABLE IF NOT EXISTS subscribers (
                     chat_id INTEGER PRIMARY KEY,
                     active BOOLEAN DEFAULT 1,
@@ -218,7 +207,7 @@ class Database:
                     upgrades_until TIMESTAMP DEFAULT NULL,
                     has_used_trial BOOLEAN DEFAULT 0,
                     has_used_zergovlox BOOLEAN DEFAULT 0,
-                     market_reminder_sent BOOLEAN DEFAULT 0,
+                    market_reminder_sent BOOLEAN DEFAULT 0,
                     upgrades_reminder_sent BOOLEAN DEFAULT 0,
                     market_expired_sent BOOLEAN DEFAULT 0,
                     upgrades_expired_sent BOOLEAN DEFAULT 0,
@@ -237,6 +226,7 @@ class Database:
                 "market_until TIMESTAMP DEFAULT NULL",
                 "upgrades_until TIMESTAMP DEFAULT NULL",
                 "has_used_trial BOOLEAN DEFAULT 0",
+                "has_used_zergovlox BOOLEAN DEFAULT 0",
                 "market_reminder_sent BOOLEAN DEFAULT 0",
                 "upgrades_reminder_sent BOOLEAN DEFAULT 0",
                 "market_expired_sent BOOLEAN DEFAULT 0",
