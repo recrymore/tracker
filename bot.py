@@ -370,7 +370,7 @@ async def handle_group_check(
 @router.message(Command("zergovlox"))
 async def handle_zergovlox(
     message: types.Message,
-    db: Database
+    db: Database,
 ) -> None:
     if message.chat.type != "private":
         return
@@ -382,7 +382,6 @@ async def handle_zergovlox(
     chat_id = user.id
 
     sub = await db.get_subscriber(chat_id)
-
     if not sub:
         sub = await db.upsert_subscriber(
             chat_id=chat_id,
@@ -391,17 +390,17 @@ async def handle_zergovlox(
             last_name=user.last_name,
         )
 
-    if sub.has_used_trial:
+    if getattr(sub, "has_used_zergovlox", False):
         await message.answer(
-            "❌ Вы уже использовали бесплатный пробный период."
+            "❌ Вы уже использовали бесплатную подписку по команде /zergovlox."
         )
         return
 
-    success, until_date = await db.activate_trial(chat_id, 72)
+    success, until_date = await db.activate_zergovlox(chat_id, 72)
 
-    if not success:
+    if not success or not until_date:
         await message.answer(
-            "❌ Не удалось активировать пробный период."
+            "❌ Не удалось активировать бесплатную подписку."
         )
         return
 
@@ -411,7 +410,7 @@ async def handle_zergovlox(
         "🎁 <b>Поздравляем!</b>\n\n"
         "Вам начислена бесплатная подписка на 3 дня.\n"
         f"Доступ открыт до: <b>{format_datetime_msk(until_date)}</b>.",
-        reply_markup=get_main_menu_keyboard(sub)
+        reply_markup=get_main_menu_keyboard(sub),
     )
     @router.message(Command("zergovlox"))
 async def handle_zergovlox(
