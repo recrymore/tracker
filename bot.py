@@ -412,7 +412,7 @@ async def handle_zergovlox(
         f"Доступ открыт до: <b>{format_datetime_msk(until_date)}</b>.",
         reply_markup=get_main_menu_keyboard(sub),
     )
-    @router.message(Command("zergovlox"))
+  @router.message(Command("zergovlox"))
 async def handle_zergovlox(
     message: types.Message,
     db: Database
@@ -450,6 +450,8 @@ async def handle_zergovlox(
         f"Доступ открыт до: <b>{format_datetime_msk(result)}</b>.",
         reply_markup=get_main_menu_keyboard(sub)
     )
+
+
 @router.message(Command("stop"))
 async def handle_stop(message: types.Message, db: Database) -> None:
     """Команда /stop — отключение рассылки для пользователя."""
