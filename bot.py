@@ -231,11 +231,17 @@ def get_price_text(sub: Subscriber) -> str:
 async def handle_start(
     message: types.Message, db: Database, config: Optional[AppConfig] = None
 ) -> None:
-    chat_id = message.chat.id
-    user = message.from_user
 
+    # Запрещаем запуск команды /start внутри групп
+    if message.chat.type != "private":
+        return
+
+    user = message.from_user
     if not user:
         return
+
+    # Используем ID пользователя, а не ID чата
+    chat_id = user.id
 
     username = user.username
     first_name = user.first_name
