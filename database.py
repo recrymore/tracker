@@ -1599,6 +1599,80 @@ class Database:
             )
             await db.commit()
             return True, trial_until
+            
+async def activate_zergovlox(self, chat_id: int) -> Tuple[bool, str]:
+    """Выдаёт акционные 3 дня только один раз."""
+    async with aiosqlite.connect(self.db_path) as db:
+        await db.execute("PRAGMA busy_timeout=10000;")
+        await db.execute("BEGIN IMMEDIATE")
+
+        async with db.execute(
+            """
+            SELECT has_used_zergovlox, market_until, upgrades_until
+            FROM subscribers
+            WHERE chat_id = ?
+            """,
+            (chat_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+
+        if not row:
+            await db.rollback()
+            return False, "Пользователь не найден"
+
+        has_used, m_until, u_until = row
+
+        if has_used:
+            await db.rollback()
+            return False, "Вы уже использовали акцию ZERGOVLOX"
+
+        trial_until = (
+            datetime.now(timezone.utc) + timedelta(hours=72)
+        ).strftime("%Y-%m-%d %H:%M:%S")
+
+        def later_expiry(existing):
+            if not existing:
+                return trial_until
+
+            try:
+                old_date = datetime.strptime(
+                    str(existing), "%Y-%m-%d %H:%M:%S"
+                )
+                new_date = datetime.strptime(
+                    trial_until, "%Y-%m-%d %H:%M:%S"
+                )
+                return max(old_date, new_date).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                )
+            except ValueError:
+                return None
+
+        new_market_until = later_expiry(m_until)
+        new_upgrades_until = later_expiry(u_until)
+
+        if new_market_until is None or new_upgrades_until is None:
+            await db.rollback()
+            return False, "Не удалось проверить срок существующей подписки"
+
+        await db.execute(
+            """
+            UPDATE subscribers
+            SET has_used_zergovlox = 1,
+                market_until = ?,
+                upgrades_until = ?,
+                mode = 'both',
+                market_reminder_sent = 0,
+                upgrades_reminder_sent = 0,
+                market_expired_sent = 0,
+                upgrades_expired_sent = 0,
+                active = 1
+            WHERE chat_id = ?
+            """,
+            (new_market_until, new_upgrades_until, chat_id),
+        )
+
+        await db.commit()
+        return True, max(new_market_until, new_upgrades_until)
 
     # ------------------ Заявки и платежи ------------------
 
