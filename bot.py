@@ -231,12 +231,15 @@ def get_price_text(sub: Subscriber) -> str:
 async def handle_start(
     message: types.Message, db: Database, config: Optional[AppConfig] = None
 ) -> None:
-    """Команда /start — регистрация подписчика и открытие главного меню."""
     chat_id = message.chat.id
     user = message.from_user
-    username = str(user.username) if (user and isinstance(user.username, str)) else None
-    first_name = str(user.first_name) if (user and isinstance(user.first_name, str)) else None
-    last_name = str(user.last_name) if (user and isinstance(user.last_name, str)) else None
+
+    if not user:
+        return
+
+    username = user.username
+    first_name = user.first_name
+    last_name = user.last_name
 
     sub = await db.upsert_subscriber(
         chat_id=chat_id,
@@ -245,9 +248,32 @@ async def handle_start(
         last_name=last_name,
     )
 
-    # Проверка пробного периода
+    # Сначала проверяем членство в приватной группе
+    if not await check_group_member(message.bot, user.id):
+        builder = InlineKeyboardBuilder()
+        builder.button(
+            text="🔒 Вступить в группу",
+            url=GROUP_INVITE_LINK
+        )
+        builder.button(
+            text="🔄 Проверить подписку",
+            callback_data="group:check"
+        )
+        builder.adjust(1)
+
+        await message.answer(
+            "🔐 <b>Для доступа к боту необходимо состоять в нашей закрытой группе.</b>\n\n"
+            "1. Нажмите «Вступить в группу».\n"
+            "2. Вступите в группу.\n"
+            "3. Вернитесь сюда и нажмите «Проверить подписку».",
+            reply_markup=builder.as_markup()
+        )
+        return
+
+    # Проверка пробного периода — только после подтверждения членства
     trial_msg = ""
     trial_hours = getattr(config, "trial_hours", 0) if config else 0
+
     if trial_hours > 0 and not sub.has_used_trial:
         success, until_date = await db.activate_trial(chat_id, trial_hours)
         if success:
@@ -258,17 +284,23 @@ async def handle_start(
             sub = await db.get_subscriber(chat_id) or sub
 
     greeting_text = get_main_menu_text(sub, trial_msg)
-    await message.answer(greeting_text, reply_markup=get_main_menu_keyboard(sub))
+    await message.answer(
+        greeting_text,
+        reply_markup=get_main_menu_keyboard(sub)
+    )
 
     chat_builder = InlineKeyboardBuilder()
-    chat_builder.button(text="📢 Наш канал новостей", url="https://t.me/swopkod")
+    chat_builder.button(
+        text="📢 Наш канал новостей",
+        url="https://t.me/swopkod"
+    )
     await message.answer(
         "📢 <b>Наш канал новостей</b>",
         reply_markup=chat_builder.as_markup(),
         disable_web_page_preview=True,
     )
-    logger.info(f"Пользователь {chat_id} запустил бота (/start).")
 
+    logger.info(f"Пользователь {chat_id} запустил бота (/start).")
 
 @router.message(Command("stop"))
 async def handle_stop(message: types.Message, db: Database) -> None:
