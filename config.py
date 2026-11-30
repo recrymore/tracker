@@ -41,6 +41,21 @@ class AppConfig:
     admin_username: Optional[str] = None
     usdt_master_address: str = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs"
     team_invite_link: str = "https://t.me/+your_team_invite_link"
+    logs_chat_id: Optional[int] = -1006024683843
+    listings_chat_id: Optional[int] = -1005995939954
+    topic_cheap_id: Optional[int] = -1005995939954
+    topic_medium_id: Optional[int] = -1005995939954
+    topic_expensive_id: Optional[int] = -1005995939954
+    topic_black_id: Optional[int] = -1005995939954
+    cheap_max_stars: int = 500
+    medium_max_stars: int = 2500
+    cheap_max_ton: float = 8.0
+    medium_max_ton: float = 20.0
+    expensive_max_ton: float = 150.0
+    fallback_ton_usdt_rate: float = 5.0
+    support_username: Optional[str] = "itixu"
+    news_channel_url: str = "https://t.me/itixun"
+    banner_image_path: str = "banner.jpg"
     reviews_chat_link: Optional[str] = None
     trial_hours: int = 0
     tariffs: dict = field(
@@ -78,12 +93,12 @@ class AppConfig:
     # Settings from config.yaml
     poll_interval_seconds: int = 4
     collections: List[str | int] = field(default_factory=list)
-    max_level: int = 2
+    max_level: int = 3
     supply_threshold: int = 3
     stale_minutes_threshold: int = 30
     max_nft_gifts: Optional[int] = 5
     unknown_level_policy: str = "skip"  # "skip" or "allow"
-    require_cyrillic: bool = True
+    require_cyrillic: bool = False
     require_username: bool = True
     require_gift_on_profile: bool = True
     require_exact_gift_on_profile: bool = False
@@ -93,7 +108,7 @@ class AppConfig:
     global_search_rate_limit: float = 0.5
     max_price_stars: Optional[int] = None
     max_floor_overprice_ratio: Optional[float] = None
-    max_collection_floor: Optional[int] = 17000
+    max_collection_floor: Optional[int] = None
     timezone: str = "Europe/Moscow"
     offer_discount: int = 50
     message_template: str = (
@@ -116,7 +131,7 @@ class AppConfig:
     upgrade_poll_interval: int = 2
     upgrade_models_per_batch: int = 25
     upgrade_max_probes_per_cycle: int = 20
-    upgrade_max_level: int = 2
+    upgrade_max_level: int = 3
     upgrade_owner_max_gifts: int = 5
     upgrade_unknown_gifts_policy: str = "skip"  # "skip" or "allow"
     upgrade_owner_cache_ttl: float = 6.0
@@ -211,6 +226,44 @@ def load_config(config_path: str = "config.yaml") -> AppConfig:
     usdt_master_env = os.getenv("USDT_MASTER_ADDRESS")
     if usdt_master_env and usdt_master_env.strip():
         config.usdt_master_address = usdt_master_env.strip()
+
+    for env_key, attr_name in [
+        ("LOGS_CHAT_ID", "logs_chat_id"),
+        ("LISTINGS_CHAT_ID", "listings_chat_id"),
+        ("TOPIC_CHEAP_ID", "topic_cheap_id"),
+        ("TOPIC_MEDIUM_ID", "topic_medium_id"),
+        ("TOPIC_EXPENSIVE_ID", "topic_expensive_id"),
+        ("TOPIC_BLACK_ID", "topic_black_id"),
+        ("CHEAP_MAX_STARS", "cheap_max_stars"),
+        ("MEDIUM_MAX_STARS", "medium_max_stars"),
+    ]:
+        val_env = os.getenv(env_key)
+        if val_env and val_env.strip():
+            try:
+                setattr(config, attr_name, int(val_env.strip()))
+            except ValueError:
+                logger.error(f"{env_key} в .env должен быть целым числом")
+
+    for env_f_key, attr_f_name in [
+        ("CHEAP_MAX_TON", "cheap_max_ton"),
+        ("MEDIUM_MAX_TON", "medium_max_ton"),
+        ("EXPENSIVE_MAX_TON", "expensive_max_ton"),
+        ("FALLBACK_TON_USDT_RATE", "fallback_ton_usdt_rate"),
+    ]:
+        val_f_env = os.getenv(env_f_key)
+        if val_f_env and val_f_env.strip():
+            try:
+                setattr(config, attr_f_name, float(val_f_env.strip().replace(",", ".")))
+            except ValueError:
+                logger.error(f"{env_f_key} в .env должен быть числом")
+
+    support_env = os.getenv("SUPPORT_USERNAME")
+    if support_env and support_env.strip():
+        config.support_username = support_env.strip().lstrip("@")
+
+    banner_env = os.getenv("BANNER_IMAGE_PATH")
+    if banner_env and banner_env.strip():
+        config.banner_image_path = banner_env.strip()
 
     # Load from config.yaml
     if os.path.exists(config_path):
@@ -314,8 +367,40 @@ def load_config(config_path: str = "config.yaml") -> AppConfig:
                 config.trial_hours = int(data["trial_hours"])
             if "team_invite_link" in data:
                 config.team_invite_link = str(data["team_invite_link"]).strip()
+            for y_key, attr_name in [
+                ("logs_chat_id", "logs_chat_id"),
+                ("listings_chat_id", "listings_chat_id"),
+                ("topic_cheap_id", "topic_cheap_id"),
+                ("topic_medium_id", "topic_medium_id"),
+                ("topic_expensive_id", "topic_expensive_id"),
+                ("topic_black_id", "topic_black_id"),
+                ("cheap_max_stars", "cheap_max_stars"),
+                ("medium_max_stars", "medium_max_stars"),
+            ]:
+                if y_key in data and data[y_key] is not None:
+                    try:
+                        setattr(config, attr_name, int(data[y_key]))
+                    except (ValueError, TypeError):
+                        logger.error(f"{y_key} в config.yaml должен быть целым числом")
+            for y_f_key, attr_f_name in [
+                ("cheap_max_ton", "cheap_max_ton"),
+                ("medium_max_ton", "medium_max_ton"),
+                ("expensive_max_ton", "expensive_max_ton"),
+                ("fallback_ton_usdt_rate", "fallback_ton_usdt_rate"),
+            ]:
+                if y_f_key in data and data[y_f_key] is not None:
+                    try:
+                        setattr(config, attr_f_name, float(data[y_f_key]))
+                    except (ValueError, TypeError):
+                        logger.error(f"{y_f_key} в config.yaml должен быть числом")
+            if "support_username" in data and data["support_username"]:
+                config.support_username = str(data["support_username"]).strip().lstrip("@")
+            if "banner_image_path" in data and data["banner_image_path"]:
+                config.banner_image_path = str(data["banner_image_path"]).strip()
             if "reviews_chat_link" in data and data["reviews_chat_link"]:
                 config.reviews_chat_link = str(data["reviews_chat_link"]).strip()
+            if "news_channel_url" in data and data["news_channel_url"]:
+                config.news_channel_url = str(data["news_channel_url"]).strip()
             if "tariffs" in data and isinstance(data["tariffs"], dict):
                 for sub_t, durations in data["tariffs"].items():
                     if isinstance(durations, dict):

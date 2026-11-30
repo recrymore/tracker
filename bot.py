@@ -54,8 +54,8 @@ from aiogram.client.session.aiohttp import AiohttpSession
 router = Router()
 converter = CurrencyConverter()
 
-REQUIRED_GROUP_ID = -1003105872059
-GROUP_INVITE_LINK = "https://t.me/+ZOkYXJcb7ek2NGQ6"
+REQUIRED_GROUP_ID = -1005995939954
+GROUP_INVITE_LINK = "https://t.me/+1-MW9-zpJR1iYjNh"
 
 async def check_group_member(bot: Bot, user_id: int) -> bool:
     try:
@@ -134,18 +134,12 @@ class ConsoleLoggingMiddleware(BaseMiddleware):
 def get_main_menu_text(sub: Subscriber, trial_msg: str = "") -> str:
     status_icon = "🟢 Включены" if sub.active else "🔴 Приостановлены"
     return (
-        "👋 <b>Добро пожаловать в сервис мониторинга подарков Telegram!</b>\n\n"
-        "Я отслеживаю появление новых коллекционных подарков (Collectible Gifts) "
-        "на маркете Stars и уникальных улучшений (NFT Black и Оникс Black).\n"
+        "<b>floopy track</b> — удобный мониторинг подарков Telegram, "
+        "актуальные лоты, гибкие фильтры и всё для быстрой работы.\n"
         f"{trial_msg}\n"
-        "👤 <b>Ваш статус:</b>\n"
-        f"• Уведомления: <b>{status_icon}</b>\n"
-        f"• Режим: <b>{get_mode_title(sub.mode)}</b>\n"
-        f"• Фильтр апгрейдов: <b>{get_upgrade_filter_title(getattr(sub, 'upgrade_filter', 'all'))}</b>\n"
-        f"• Диапазон цен: <b>{sub.min_price} – {sub.max_price} ★</b>\n"
-        f"• Маркет: {sub.get_status_text('market')}\n"
-        f"• Улучшения: {sub.get_status_text('upgrades')}\n\n"
-        "<i>Используйте интерактивные кнопки меню ниже:</i>"
+        "• Уведомления: <b>{status_icon}</b> | Режим: <b>{get_mode_title(sub.mode)}</b>\n"
+        "• Цены: <b>{sub.min_price} – {sub.max_price} ★</b>\n\n"
+        "<b>Выберите нужный раздел:</b>"
     )
 
 
@@ -153,21 +147,103 @@ class CustomTemplateState(StatesGroup):
     waiting_for_template = State()
 
 
-def get_main_menu_keyboard(sub: Subscriber) -> types.InlineKeyboardMarkup:
+def get_main_menu_keyboard(
+    sub: Optional[Subscriber] = None,
+    config: Optional[AppConfig] = None,
+) -> types.InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    builder.button(text="💎 Тарифы и подписка", callback_data="menu:tariffs")
-    builder.button(text="👤 Мой профиль", callback_data="menu:profile")
-    builder.button(text="⚙️ Режим уведомлений", callback_data="menu:mode")
-    builder.button(text="💰 Диапазон цен", callback_data="menu:price")
+    builder.button(text="ℹ️ Информация", callback_data="menu:help")
+    builder.button(text="👤 Профиль", callback_data="menu:profile")
+    builder.button(text="💎 Подписка", callback_data="menu:tariffs")
+
+    support_u = (getattr(config, "support_username", None) or "").strip().lstrip("@") if config else ""
+    if not support_u and config and getattr(config, "admin_username", None):
+        support_u = str(config.admin_username).strip().lstrip("@")
+    if support_u:
+        builder.button(text="🎧 Поддержка", url=f"https://t.me/{support_u}")
+    else:
+        builder.button(text="🎧 Поддержка", callback_data="menu:support")
+
+    builder.button(text="⚙️ Режим и фон", callback_data="menu:mode")
+    builder.button(text="💰 Цены", callback_data="menu:price")
     builder.button(text="📋 Занятые лоты", callback_data="menu:my")
-    builder.button(text="📝 Шаблон сообщения", callback_data="menu:template")
+    builder.button(text="📝 Шаблон", callback_data="menu:template")
 
-    toggle_text = "⏸️ Приостановить" if sub.active else "▶️ Возобновить"
-    builder.button(text=toggle_text, callback_data="menu:toggle_active")
-    builder.button(text="ℹ️ Справка", callback_data="menu:help")
-
-    builder.adjust(2, 2, 2, 2)
+    if sub is not None:
+        toggle_text = "⏸️ Пауза" if sub.active else "▶️ Пуск"
+        builder.button(text=toggle_text, callback_data="menu:toggle_active")
+        builder.button(text="← Назад", callback_data="menu:main")
+        builder.adjust(2, 2, 2, 2, 2)
+    else:
+        builder.adjust(2, 2, 2, 2)
     return builder.as_markup()
+
+
+async def send_main_menu_message(
+    target: types.Message,
+    sub: Subscriber,
+    config: Optional[AppConfig] = None,
+    trial_msg: str = "",
+) -> None:
+    text = get_main_menu_text(sub, trial_msg)
+    kb = get_main_menu_keyboard(sub, config)
+    banner_path = getattr(config, "banner_image_path", "banner.jpg") if config else "banner.jpg"
+    if banner_path and os.path.exists(banner_path):
+        try:
+            await target.answer_photo(
+                photo=types.FSInputFile(banner_path),
+                caption=text,
+                reply_markup=kb,
+            )
+            return
+        except Exception as e:
+            logger.warning(f"Не удалось отправить баннер '{banner_path}': {e}")
+    await target.answer(text, reply_markup=kb)
+
+
+async def get_lot_floor_ton(lot: LotItem, config: AppConfig) -> float:
+    """Возвращает флот лота в граммах (TON) — напрямую или через конвертацию из Stars."""
+    explicit_ton = getattr(lot, "floor_ton", None)
+    if explicit_ton is not None:
+        try:
+            val = float(explicit_ton)
+            if val >= 0:
+                return val
+        except (ValueError, TypeError):
+            pass
+
+    stars = float(getattr(lot, "price_stars", 0) or 0)
+    if stars <= 0:
+        return 0.0
+
+    usd_value = stars * 0.015
+    rate = await converter.get_ton_usdt_rate()
+    if rate is None or rate <= 0:
+        rate = float(getattr(config, "fallback_ton_usdt_rate", 5.0) or 5.0)
+    return usd_value / rate
+
+
+async def resolve_log_topic_id(lot: LotItem, config: AppConfig) -> Optional[int]:
+    """Определяет message_thread_id (подгруппу/топик) в группе логов по флору в граммах (TON) или чёрному фону."""
+    backdrop_low = (getattr(lot, "backdrop", None) or "").strip().lower()
+    is_black = any(token in backdrop_low for token in ("black", "оникс", "onyx", "чёрн", "черн"))
+    if is_black and getattr(config, "topic_black_id", None):
+        return config.topic_black_id
+
+    floor_ton = await get_lot_floor_ton(lot, config)
+    cheap_max_ton = float(getattr(config, "cheap_max_ton", 8.0) if getattr(config, "cheap_max_ton", None) is not None else 8.0)
+    medium_max_ton = float(getattr(config, "medium_max_ton", 20.0) if getattr(config, "medium_max_ton", None) is not None else 20.0)
+    expensive_max_ton = float(getattr(config, "expensive_max_ton", 150.0) if getattr(config, "expensive_max_ton", None) is not None else 150.0)
+
+    if floor_ton <= cheap_max_ton and getattr(config, "topic_cheap_id", None):
+        return config.topic_cheap_id
+    if floor_ton <= medium_max_ton and getattr(config, "topic_medium_id", None):
+        return config.topic_medium_id
+    if floor_ton <= expensive_max_ton and getattr(config, "topic_expensive_id", None):
+        return config.topic_expensive_id
+    if getattr(config, "topic_expensive_id", None):
+        return config.topic_expensive_id
+    return None
 
 
 def get_template_text(sub: Subscriber, default_tpl: str) -> str:
@@ -289,16 +365,17 @@ async def handle_start(
             )
             sub = await db.get_subscriber(chat_id) or sub
 
-    greeting_text = get_main_menu_text(sub, trial_msg)
-    await message.answer(
-        greeting_text,
-        reply_markup=get_main_menu_keyboard(sub)
+    await send_main_menu_message(
+        target=message,
+        sub=sub,
+        config=config,
+        trial_msg=trial_msg,
     )
 
     chat_builder = InlineKeyboardBuilder()
     chat_builder.button(
         text="📢 Наш канал новостей",
-        url="https://t.me/swopkod"
+        url="https://t.me/itixun"
     )
     await message.answer(
         "📢 <b>Наш канал новостей</b>",
@@ -359,7 +436,7 @@ async def handle_group_check(
     chat_builder = InlineKeyboardBuilder()
     chat_builder.button(
         text="📢 Наш канал новостей",
-        url="https://t.me/swopkod"
+        url="https://t.me/itixun"
     )
 
     await callback.message.answer(
@@ -412,7 +489,7 @@ async def handle_zergovlox(
         f"Доступ открыт до: <b>{format_datetime_msk(until_date)}</b>.",
         reply_markup=get_main_menu_keyboard(sub),
     )
-  @router.message(Command("zergovlox"))
+@router.message(Command("zergovlox"))
 async def handle_zergovlox(
     message: types.Message,
     db: Database
@@ -2117,11 +2194,37 @@ async def handle_menu_help_callback(callback: types.CallbackQuery) -> None:
         "<i>Всё управление ботом осуществляется исключительно с помощью интерактивных кнопок.</i>"
     )
     builder = InlineKeyboardBuilder()
-    builder.button(text="💎 Тарифы и подписка", callback_data="menu:tariffs")
-    builder.button(text="◀️ Главное меню", callback_data="menu:main")
+    builder.button(text="💎 Подписка", callback_data="menu:tariffs")
+    builder.button(text="← Назад", callback_data="menu:main")
     builder.adjust(1)
     if callback.message:
-        await callback.message.edit_text(text, reply_markup=builder.as_markup())
+        try:
+            await callback.message.edit_text(text, reply_markup=builder.as_markup())
+        except Exception:
+            await callback.message.answer(text, reply_markup=builder.as_markup())
+    await callback.answer()
+
+
+@router.callback_query(F.data == "menu:support")
+async def handle_menu_support_callback(
+    callback: types.CallbackQuery, config: Optional[AppConfig] = None
+) -> None:
+    support_u = (getattr(config, "support_username", None) or "").strip().lstrip("@") if config else ""
+    if not support_u and config and getattr(config, "admin_username", None):
+        support_u = str(config.admin_username).strip().lstrip("@")
+    builder = InlineKeyboardBuilder()
+    if support_u:
+        builder.button(text="🎧 Написать в поддержку", url=f"https://t.me/{support_u}")
+        text = f"🎧 <b>Поддержка</b>\n\nПо всем вопросам обращайтесь к @{support_u}."
+    else:
+        text = "🎧 <b>Поддержка</b>\n\nКонтакт поддержки не задан (укажите support_username или admin_username в конфиге)."
+    builder.button(text="← Назад", callback_data="menu:main")
+    builder.adjust(1)
+    if callback.message:
+        try:
+            await callback.message.edit_text(text, reply_markup=builder.as_markup())
+        except Exception:
+            await callback.message.answer(text, reply_markup=builder.as_markup())
     await callback.answer()
 
 
@@ -2408,6 +2511,7 @@ async def send_notification_to_user(
     text: str,
     reply_markup: Optional[types.InlineKeyboardMarkup],
     db: Database,
+    message_thread_id: Optional[int] = None,
 ) -> Optional[types.Message]:
     """Отправка сообщения одному пользователю с защитой от 429 Flood Control и без блокировки общего потока."""
     now_ts = asyncio.get_running_loop().time()
@@ -2437,12 +2541,15 @@ async def send_notification_to_user(
         for attempt in range(3):
             try:
                 async with _bot_api_semaphore:
-                    msg = await bot.send_message(
-                        chat_id=chat_id,
-                        text=text,
-                        reply_markup=reply_markup,
-                        disable_web_page_preview=False,
-                    )
+                    send_kwargs: Dict[str, Any] = {
+                        "chat_id": chat_id,
+                        "text": text,
+                        "reply_markup": reply_markup,
+                        "disable_web_page_preview": False,
+                    }
+                    if message_thread_id is not None and message_thread_id > 0:
+                        send_kwargs["message_thread_id"] = message_thread_id
+                    msg = await bot.send_message(**send_kwargs)
                     return msg
             except TelegramRetryAfter as e:
                 wait_time = e.retry_after
@@ -2497,22 +2604,20 @@ def lot_priority_key(lot: LotItem) -> int:
 async def outbox_broadcaster_worker(
     bot: Bot, db: Database, config: AppConfig
 ) -> None:
-    """Фоновый воркер: моментально читает новые лоты из outbox и распределяет их подписчикам без искусственных задержек."""
-    logger.info("Воркер рассылки outbox запущен (без искусственного ограничения скорости лотов в секунду).")
-
-    round_robin_index = 0
+    """Фоновый воркер: читает новые лоты из outbox и отправляет логи в группу и подгруппы (топики) по цене/фону."""
+    logger.info("Воркер рассылки outbox запущен (режим отправки логов в группу и топики по цене).")
 
     while True:
         try:
-            pending_items = await db.get_pending_outbox(limit=20)
-            if not pending_items:
-                await asyncio.sleep(0.20)  # Сверхбыстрый опрос без паразитной нагрузки на SQLite
+            target_group_id = getattr(config, "logs_chat_id", None) or REQUIRED_GROUP_ID
+            if not target_group_id:
+                logger.warning("Не задан ID группы для логов (logs_chat_id / REQUIRED_GROUP_ID).")
+                await asyncio.sleep(1.0)
                 continue
 
-            active_subscribers = await db.get_active_subscribers()
-            if not active_subscribers:
-                for outbox_id, _ in pending_items:
-                    await db.mark_outbox_done(outbox_id)
+            pending_items = await db.get_pending_outbox(limit=20)
+            if not pending_items:
+                await asyncio.sleep(0.20)
                 continue
 
             # Сортировка пачки по приоритету (motivated -> liquid -> stale -> other)
@@ -2522,39 +2627,14 @@ async def outbox_broadcaster_worker(
             for outbox_id, lot in pending_items:
                 await db.mark_outbox_processing(outbox_id)
                 event_type = getattr(lot, "event_type", "market")
-                # Строгий фильтр: профили без NFT-подарков (0 или None) или больше max_nft_gifts категорически не рассылаются в логах
                 max_allowed = getattr(config, "max_nft_gifts", 5) or 5
-                if lot.nft_gifts_count is None or lot.nft_gifts_count <= 0 or lot.nft_gifts_count > max_allowed:
+                if (
+                    event_type != "upgrade"
+                    and (lot.nft_gifts_count is None or lot.nft_gifts_count <= 0 or lot.nft_gifts_count > max_allowed)
+                ):
                     await db.mark_outbox_done(outbox_id)
                     continue
 
-                # Определяем подходящих подписчиков
-                eligible = []
-                for sub in active_subscribers:
-                    if event_type == "upgrade":
-                        if sub.mode in ("upgrades", "both") and sub.has_upgrades_access():
-                            if sub.allows_upgrade_backdrop(getattr(lot, "backdrop", None)):
-                                eligible.append(sub)
-                    else:
-                        if (
-                            sub.mode in ("market", "both")
-                            and sub.has_market_access()
-                            and sub.min_price <= lot.price_stars <= sub.max_price
-                        ):
-                            eligible.append(sub)
-
-                if not eligible:
-                    await db.mark_outbox_done(outbox_id)
-                    continue
-
-                # Распределение логов: делятся между юзерами или отправляются всем
-                if getattr(config, "distribute_leads_round_robin", False):
-                    target_subs = [eligible[round_robin_index % len(eligible)]]
-                    round_robin_index += 1
-                else:
-                    target_subs = eligible
-
-                # Формируем карточку и первоначальную клавиатуру с кнопкой занятия лота
                 message_text = lot.format_notification_html()
 
                 builder = InlineKeyboardBuilder()
@@ -2565,30 +2645,47 @@ async def outbox_broadcaster_worker(
                 builder.adjust(1)
                 reply_markup = builder.as_markup()
 
-                # Мгновенная параллельная доставка всем подписчикам с гарантией изоляции сбоев
-                async def _send_sub(sub: Subscriber) -> None:
-                    try:
-                        sent_msg = await send_notification_to_user(
-                            bot=bot,
-                            chat_id=sub.chat_id,
-                            text=message_text,
-                            reply_markup=reply_markup,
-                            db=db,
+                thread_id = await resolve_log_topic_id(lot, config)
+
+                try:
+                    sent_msg = await send_notification_to_user(
+                        bot=bot,
+                        chat_id=target_group_id,
+                        text=message_text,
+                        reply_markup=reply_markup,
+                        db=db,
+                        message_thread_id=thread_id,
+                    )
+                    if sent_msg and hasattr(sent_msg, "message_id"):
+                        await db.record_outbox_dispatch(
+                            outbox_id=outbox_id,
+                            chat_id=target_group_id,
+                            message_id=sent_msg.message_id,
                         )
-                        if sent_msg and hasattr(sent_msg, "message_id"):
-                            await db.record_outbox_dispatch(
-                                outbox_id=outbox_id,
-                                chat_id=sub.chat_id,
-                                message_id=sent_msg.message_id,
+                    listings_gid = getattr(config, "listings_chat_id", None)
+                    if listings_gid and listings_gid != target_group_id:
+                        try:
+                            l_msg = await send_notification_to_user(
+                                bot=bot,
+                                chat_id=listings_gid,
+                                text=message_text,
+                                reply_markup=reply_markup,
+                                db=db,
                             )
-                    except Exception as sub_err:
-                        logger.error(f"Ошибка при доставке сообщения подписчику {sub.chat_id}: {sub_err}")
+                            if l_msg and hasattr(l_msg, "message_id"):
+                                await db.record_outbox_dispatch(
+                                    outbox_id=outbox_id,
+                                    chat_id=listings_gid,
+                                    message_id=l_msg.message_id,
+                                )
+                        except Exception as l_err:
+                            logger.warning(f"Не удалось отправить лог в группу листингов {listings_gid}: {l_err}")
+                    logger.info(
+                        f"✅ [БОТ] Лог outbox #{outbox_id} ({lot.title} #{lot.num}, {lot.price_stars} ★, {event_type}) отправлен в группу {target_group_id} (topic={thread_id})"
+                    )
+                except Exception as grp_err:
+                    logger.error(f"Ошибка при отправке лога в группу {target_group_id} (topic={thread_id}): {grp_err}")
 
-                await asyncio.gather(*[_send_sub(s) for s in target_subs], return_exceptions=True)
-
-                logger.info(
-                    f"✅ [БОТ] Обработка outbox #{outbox_id} ({lot.title} #{lot.num}, {event_type}) отправлена подписчикам"
-                )
                 await db.mark_outbox_done(outbox_id)
 
                 # Искусственное ограничение скорости снято: лоты уходят моментально,
