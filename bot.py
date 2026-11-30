@@ -1,4 +1,5 @@
 import asyncio
+import os
 import html
 import logging
 import sys
@@ -187,7 +188,7 @@ async def send_main_menu_message(
 ) -> None:
     text = get_main_menu_text(sub, trial_msg)
     kb = get_main_menu_keyboard(sub, config)
-    banner_path = getattr(config, "banner_image_path", "banner.jpg") if config else "banner.jpg"
+    banner_path = getattr(config, "banner_image_path", None) if config else None
     if banner_path and os.path.exists(banner_path):
         try:
             await target.answer_photo(
@@ -489,46 +490,6 @@ async def handle_zergovlox(
         f"Доступ открыт до: <b>{format_datetime_msk(until_date)}</b>.",
         reply_markup=get_main_menu_keyboard(sub),
     )
-@router.message(Command("zergovlox"))
-async def handle_zergovlox(
-    message: types.Message,
-    db: Database
-) -> None:
-    if message.chat.type != "private":
-        return
-
-    user = message.from_user
-    if not user:
-        return
-
-    chat_id = user.id
-
-    sub = await db.get_subscriber(chat_id)
-
-    if not sub:
-        sub = await db.upsert_subscriber(
-            chat_id=chat_id,
-            username=user.username,
-            first_name=user.first_name,
-            last_name=user.last_name,
-        )
-
-    success, result = await db.activate_zergovlox(chat_id)
-
-    if not success:
-        await message.answer(f"❌ {result}")
-        return
-
-    sub = await db.get_subscriber(chat_id) or sub
-
-    await message.answer(
-        "🎁 <b>Поздравляем!</b>\n\n"
-        "Вам начислена бесплатная подписка на 3 дня!\n"
-        f"Доступ открыт до: <b>{format_datetime_msk(result)}</b>.",
-        reply_markup=get_main_menu_keyboard(sub)
-    )
-
-
 @router.message(Command("stop"))
 async def handle_stop(message: types.Message, db: Database) -> None:
     """Команда /stop — отключение рассылки для пользователя."""
